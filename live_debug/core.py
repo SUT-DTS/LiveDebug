@@ -1435,6 +1435,130 @@ def sample_at(item: WatchItem, t: float, render_style: str = "阶跃") -> float 
     return sample_near(item, t)
 
 
+def values_at(item: WatchItem, t: float, interpolate: bool = False) -> list | None:
+    """Return full scalar/vector values recorded in ``item`` at timestamp ``t``."""
+    ts = item.times_view()
+    n = len(ts)
+    if n > 0:
+        i = int(np.searchsorted(ts, t, side="right"))
+        idx = 0 if i <= 0 else (n - 1 if i >= n else i - 1)
+        if interpolate and not item._v_is_int and 0 < i < n:
+            dt = float(ts[i] - ts[i - 1])
+            if dt > 1e-12:
+                alpha = max(0.0, min(1.0, (float(t) - float(ts[i - 1])) / dt))
+                v0 = item.row_values(i - 1)
+                v1 = item.row_values(i)
+                if len(v0) == len(v1):
+                    return [float(a) + (float(b) - float(a)) * alpha for a, b in zip(v0, v1)]
+        return item.row_values(idx)
+    if item._arch and item.var.count == 1:
+        for b in item._arch:
+            if b[0] >= t:
+                return [float(b[3])]
+        return [float(item._arch[-1][3])]
+    return None
+
+
+def watch_time_bounds(items: Sequence[WatchItem]) -> tuple[float, float] | None:
+    """Return global ``(t_min, t_max)`` across watched items with recorded samples."""
+    t_lo: float | None = None
+    t_hi: float | None = None
+    for it in items:
+        if it.var.is_struct:
+            continue
+        ts = it.times_view()
+        if len(ts) > 0:
+            a, b = float(ts[0]), float(ts[-1])
+            t_lo = a if t_lo is None else min(t_lo, a)
+            t_hi = b if t_hi is None else max(t_hi, b)
+        elif it._arch:
+            a, b = float(it._arch[0][0]), float(it._arch[-1][0])
+            t_lo = a if t_lo is None else min(t_lo, a)
+            t_hi = b if t_hi is None else max(t_hi, b)
+    if t_lo is None or t_hi is None:
+        return None
+    if t_hi < t_lo:
+        t_hi = t_lo
+    return t_lo, t_hi
+
+
+def _sample_scalar_series_on_grid(item: WatchItem | None, grid_t: np.ndarray) -> np.ndarray:
+    """Vectorized lookup of first scalar element of ``item`` evaluated on ``grid_t``."""
+    out = np.zeros(len(grid_t), dtype=np.float64)
+    if item is None or len(grid_t) == 0:
+        return out
+    ts = item.times_view()
+    if len(ts) == 0:
+        return out
+    vs = item.values_view()
+    ys = vs[:, 0].astype(np.float64) if vs is not None and vs.shape[1] >= 1 else item.disp_view()
+    idx = np.clip(np.searchsorted(ts, grid_t, side="right") - 1, 0, len(ts) - 1)
+    return ys[idx]
+
+
+def trail_points_at(
+    get_watch_item,
+    obj_dict: dict,
+    t_end: float,
+    trail_sec: float,
+    max_pts: int = 240,
+) -> list[tuple[float, np.ndarray]]:
+    """Build chronological ``(t, xyz)`` trail points over ``[t_end - trail_sec, t_end]``."""
+    span = min(60.0, max(0.05, float(trail_sec)))
+    t_lo = float(t_end) - span
+    t_hi = float(t_end)
+
+    p_names = [str(obj_dict.get(k, "")).strip() for k in ("px", "py", "pz")]
+    m4_name = str(obj_dict.get("m4", "")).strip() if obj_dict.get("mode") == MODE_M4 else ""
+
+    if any(p_names):
+        axis_items = [get_watch_item(nm) if nm else None for nm in p_names]
+        # Prefer densest bound position axis as time grid for crisp 3D trajectories
+        best_ts = None
+        for ait in axis_items:
+            if ait is None or ait.sample_count <= 0:
+                continue
+            ts = ait.times_view()
+            i0 = int(np.searchsorted(ts, t_lo, side="left"))
+            i1 = int(np.searchsorted(ts, t_hi, side="right"))
+            if i1 > i0 and (best_ts is None or (i1 - i0) > len(best_ts)):
+                best_ts = ts[i0:i1]
+        if best_ts is None or len(best_ts) == 0:
+            return []
+        if len(best_ts) > max_pts:
+            sel = np.linspace(0, len(best_ts) - 1, max_pts, dtype=np.int64)
+            grid_t = best_ts[sel]
+        else:
+            grid_t = np.asarray(best_ts, dtype=np.float64)
+        xs = _sample_scalar_series_on_grid(axis_items[0], grid_t)
+        ys = _sample_scalar_series_on_grid(axis_items[1], grid_t)
+        zs = _sample_scalar_series_on_grid(axis_items[2], grid_t)
+        pts = np.column_stack((xs, ys, zs))
+        return [(float(grid_t[k]), pts[k]) for k in range(len(grid_t))]
+
+    if m4_name:
+        mit = get_watch_item(m4_name)
+        if mit is None or mit.sample_count <= 0:
+            return []
+        vs = mit.values_view()
+        if vs is None or vs.shape[1] < 12:
+            return []
+        ts = mit.times_view()
+        i0 = int(np.searchsorted(ts, t_lo, side="left"))
+        i1 = int(np.searchsorted(ts, t_hi, side="right"))
+        if i1 <= i0:
+            return []
+        if (i1 - i0) > max_pts:
+            sel = np.linspace(i0, i1 - 1, max_pts, dtype=np.int64)
+        else:
+            sel = np.arange(i0, i1, dtype=np.int64)
+        grid_t = ts[sel]
+        pts = vs[sel][:, [3, 7, 11]].astype(np.float64)
+        return [(float(grid_t[k]), pts[k]) for k in range(len(grid_t))]
+
+    return []
+
+
 def fmt_dt_interval(dt_sec: float) -> tuple[str, str]:
     """Format cursor time delta (signed) and equivalent frequency 1/|dt|."""
     abs_dt = abs(float(dt_sec))

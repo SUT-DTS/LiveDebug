@@ -488,6 +488,7 @@ class WaveCanvasWidget(QWidget):
         self.on_subplot_count_changed: Callable[[int], None] | None = None
         self.on_channel_meta_changed: Callable[[], None] | None = None
         self.on_cursor_stats: Callable[[dict | None], None] | None = None
+        self.on_replay_seek: Callable[[float], None] | None = None
 
         self._pan_off = 0.0
         self._hover_x: float | None = None
@@ -496,6 +497,11 @@ class WaveCanvasWidget(QWidget):
         self._cursor_b: float | None = None
         self._drag_marker_role: str | None = None
         self._marker_badges: list[tuple[int, QRectF, float, str]] = []
+        self._replay_active: bool = False
+        self._replay_t: float | None = None
+        self._replay_hit_x: float | None = None
+        self._replay_badge_rect: QRectF | None = None
+        self._dragging_replay: bool = False
         self._fit_overlays: dict[str, dict] = {}
         self._last_stats_emit_t: float = 0.0
         self._drag: tuple[float, float] | None = None
@@ -574,6 +580,49 @@ class WaveCanvasWidget(QWidget):
             self.on_channel_meta_changed()
         if self._on_watch_meta is not None:
             self._on_watch_meta()
+
+    def set_replay_state(
+        self,
+        active: bool,
+        t: float | None,
+        ensure_visible: bool = False,
+    ) -> None:
+        """Update Time Machine cursor timestamp and optionally scroll viewport into view."""
+        self._replay_active = bool(active and t is not None)
+        self._replay_t = float(t) if (active and t is not None) else None
+        if not self._replay_active:
+            self._replay_hit_x = None
+            self._replay_badge_rect = None
+            self._dragging_replay = False
+        elif ensure_visible and not self.fit_width and self._replay_t is not None:
+            items = self._filtered_items(visible_only=True, with_data=True)
+            if items:
+                tmax = max(
+                    (float(it.times_view()[-1]) if it.sample_count > 0 else float(it._arch[-1][0]))
+                    for it in items
+                )
+                tmin = min(
+                    (float(it._arch[0][0]) if it._arch else (float(it.times_view()[0]) if it.sample_count > 0 else 0.0))
+                    for it in items
+                )
+                win = max(0.2, self.win_secs)
+                maxpan = max(0.0, (tmax - tmin) - win)
+                cur_hi = tmax - min(self._pan_off, maxpan)
+                cur_lo = cur_hi - win
+                rt = self._replay_t
+                if rt < cur_lo + 0.04 * win or rt > cur_hi - 0.04 * win:
+                    target_hi = rt + 0.5 * win
+                    self._pan_off = max(0.0, min(maxpan, tmax - target_hi))
+        self.update()
+
+    def _hit_replay(self, pos: QPointF) -> bool:
+        if not self._replay_active:
+            return False
+        if self._replay_badge_rect is not None and self._replay_badge_rect.adjusted(-4.0, -3.0, 4.0, 4.0).contains(pos):
+            return True
+        if self._replay_hit_x is not None and abs(float(pos.x()) - self._replay_hit_x) <= 8.0:
+            return True
+        return False
 
     def _set_subplot_count_internal(self, count: int) -> None:
         c = max(1, min(4, int(count)))
@@ -887,6 +936,13 @@ class WaveCanvasWidget(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             pos = event.position()
+            if (event.modifiers() & Qt.AltModifier) or self._hit_replay(pos):
+                tm = self._pixel_to_time_clamped(float(pos.x()))
+                if tm is not None and self.on_replay_seek is not None:
+                    self._dragging_replay = True
+                    self.setCursor(Qt.SizeHorCursor)
+                    self.on_replay_seek(tm)
+                    return
             role = self._hit_marker_badge(pos)
             if role is None and (event.modifiers() & Qt.ShiftModifier):
                 hit = self._find_near_marker(float(pos.x()), tol_px=8.0)
@@ -920,11 +976,21 @@ class WaveCanvasWidget(QWidget):
             if len(self._markers) >= 2:
                 menu.addAction("设为标尺 A", lambda _chk=False, idx=hit: self.set_marker_role(idx, "A"))
                 menu.addAction("设为标尺 B", lambda _chk=False, idx=hit: self.set_marker_role(idx, "B"))
+            if self.on_replay_seek is not None:
+                menu.addAction(
+                    "⏱ 从此标记开始时光机回放",
+                    lambda _chk=False, tm=self._markers[hit]: self.on_replay_seek(tm),
+                )
             menu.addAction("删除此时间标记", lambda _chk=False, idx=hit: self.remove_marker(idx))
         else:
             tm = self._pixel_to_time(x)
             if tm is not None:
                 menu.addAction("标记此处时间点 (中键)", lambda _chk=False, t=tm: self.add_marker(t))
+                if self.on_replay_seek is not None:
+                    menu.addAction(
+                        "⏱ 从此时刻打开时光机回放",
+                        lambda _chk=False, t=tm: self.on_replay_seek(t),
+                    )
         menu.addAction("放置 A/B 双标尺（测量区间）", self.place_default_ab)
         if self.ab_pair() is not None:
             menu.addAction("交换标尺 A / B", self.swap_ab_cursors)
@@ -967,6 +1033,7 @@ class WaveCanvasWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
+            self._dragging_replay = False
             if self._drag_marker_role is not None:
                 self._drag_marker_role = None
                 self._emit_cursor_stats(force=True)
@@ -977,6 +1044,11 @@ class WaveCanvasWidget(QWidget):
         pos = event.position()
         x = pos.x()
         self._hover_x = x
+        if self._dragging_replay:
+            new_t = self._pixel_to_time_clamped(x)
+            if new_t is not None and self.on_replay_seek is not None:
+                self.on_replay_seek(new_t)
+            return
         if self._drag_marker_role is not None:
             new_t = self._pixel_to_time_clamped(x)
             if new_t is not None and self._markers:
@@ -1008,7 +1080,7 @@ class WaveCanvasWidget(QWidget):
             dt = (x - x0) / max(1.0, xw) * (hi - lo)
             self._pan_off = max(0.0, p0 + dt)
         elif self._drag is None:
-            if self._hit_marker_badge(pos) is not None:
+            if self._hit_replay(pos) or self._hit_marker_badge(pos) is not None:
                 self.setCursor(Qt.SizeHorCursor)
             else:
                 self.unsetCursor()
@@ -1552,10 +1624,27 @@ class WaveCanvasWidget(QWidget):
                     p.setPen(cal_col if is_dark else fg_col)
                     p.drawText(crect, Qt.AlignCenter, cal_txt)
 
+        # Time Machine synchronized replay cursor ("T")
+        self._replay_hit_x = None
+        self._replay_badge_rect = None
+        if self._replay_active and self._replay_t is not None and span_t > 1e-12:
+            if lo <= self._replay_t <= hi:
+                rx = left + (self._replay_t - lo) / span_t * xw
+                self._replay_hit_x = rx
+                tm_col = QColor("#C084FC" if is_dark else "#7C3AED")
+                r_badge, _ = self._draw_time_probe(
+                    p, rx, self._replay_t, sub_specs,
+                    left, right, top, bot, w, h, xw, yh,
+                    cfg, fg_col, muted_col, pinned=True,
+                    role_label="⏱", role_color=tm_col,
+                )
+                self._replay_badge_rect = r_badge
+
         # Transient mouse hover crosshair (skipped if directly on top of a pinned marker)
         if self._hover_x is not None and left <= self._hover_x <= w - right:
             hx = float(self._hover_x)
-            if not any(abs(hx - px0) <= 5.0 for px0 in pinned_xs):
+            hit_tm = self._replay_hit_x is not None and abs(hx - self._replay_hit_x) <= 5.0
+            if not hit_tm and not any(abs(hx - px0) <= 5.0 for px0 in pinned_xs):
                 t_cur = lo + (hx - left) / max(1.0, xw) * (hi - lo)
                 self._draw_time_probe(
                     p, hx, t_cur, sub_specs,
@@ -1768,6 +1857,7 @@ class WaveView(QWidget):
         on_pick_add: Callable[[Callable[[str], None]], None] | None = None,
         on_ensure_watch: Callable[[str], None] | None = None,
         on_set_color: Callable[[str, str], None] | None = None,
+        on_replay_seek: Callable[[float], None] | None = None,
         state: dict | None = None,
         per_window_vars: bool = False,
     ) -> None:
@@ -1785,6 +1875,7 @@ class WaveView(QWidget):
         root.setSpacing(0)
 
         self.canvas = WaveCanvasWidget(get_watch, get_cfg, on_fps=on_fps, on_watch_meta=on_watch_meta)
+        self.canvas.on_replay_seek = on_replay_seek
         if isinstance(state, dict) or per_window_vars:
             vlist = state.get("vars") if isinstance(state, dict) else None
             self.canvas.selected_vars = [str(v) for v in vlist if v] if isinstance(vlist, list) else []
@@ -1818,6 +1909,11 @@ class WaveView(QWidget):
         if isinstance(state, dict):
             self.load_state(state)
         self.apply_theme()
+
+    def set_replay_state(
+        self, active: bool, t: float | None, ensure_visible: bool = False
+    ) -> None:
+        self.canvas.set_replay_state(active, t, ensure_visible=ensure_visible)
 
     def _toggle_drawer(self) -> None:
         self._drawer_ctl.toggle()

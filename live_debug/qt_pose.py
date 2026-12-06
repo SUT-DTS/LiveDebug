@@ -76,6 +76,7 @@ from .core import (
     default_ui_font_family,
     euler_ryp_to_matrix,
     quat_to_matrix,
+    trail_points_at,
 )
 from .mesh3mf import build_mesh_cache_file, load_mesh, write_mesh_cache
 from .qt_theme import (
@@ -469,6 +470,10 @@ class PoseCanvasWidget(QWidget):
         self.pany = 0.0
         self._drag_rot: tuple[float, float] | None = None
         self._drag_pan: tuple[float, float] | None = None
+        self._drag_trail_pick: bool = False
+        self._trail_pick_pts: list[tuple[int, float, float, float, QColor]] = []
+        self._hover_trail_pt: tuple[int, float, float, float, QColor] | None = None
+        self.setMouseTracking(True)
         self.pose_cost = 0.0
         self._frame_pix: QPixmap | None = None
         self._frame_key: tuple[int, int, float] = (0, 0, 1.0)
@@ -512,9 +517,31 @@ class PoseCanvasWidget(QWidget):
             if self._on_fps is not None:
                 self._on_fps(fps)
 
+    def _pick_trail_near(self, x: float, y: float, max_r: float = 11.0):
+        best = None
+        best_d2 = max_r * max_r
+        for pt in self._trail_pick_pts:
+            dx = pt[2] - x
+            dy = pt[3] - y
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best = pt
+        return best
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
         if event.button() == Qt.LeftButton:
+            replay_on, _ = self._pv.replay_state()
+            alt = bool(event.modifiers() & Qt.AltModifier)
+            if replay_on or alt:
+                hit = self._pick_trail_near(pos.x(), pos.y(), 24.0 if alt else 10.0)
+                if hit is not None:
+                    self._drag_trail_pick = True
+                    self._hover_trail_pt = hit
+                    self.setCursor(Qt.PointingHandCursor)
+                    self._pv.seek_replay_time(hit[1])
+                    return
             self._drag_rot = (pos.x(), pos.y())
             self.setCursor(Qt.ClosedHandCursor)
         elif event.button() == Qt.RightButton:
@@ -524,12 +551,19 @@ class PoseCanvasWidget(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             self._drag_rot = None
+            self._drag_trail_pick = False
         elif event.button() == Qt.RightButton:
             self._drag_pan = None
         self.unsetCursor()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
+        if self._drag_trail_pick:
+            hit = self._pick_trail_near(pos.x(), pos.y(), 120.0)
+            if hit is not None:
+                self._hover_trail_pt = hit
+                self._pv.seek_replay_time(hit[1])
+            return
         if self._drag_rot is not None:
             x0, y0 = self._drag_rot
             self.az = (self.az + (pos.x() - x0) * 0.6) % 360.0
@@ -541,6 +575,22 @@ class PoseCanvasWidget(QWidget):
             self.panx += pos.x() - x0
             self.pany += pos.y() - y0
             self._drag_pan = (pos.x(), pos.y())
+            self.update()
+        else:
+            replay_on, _ = self._pv.replay_state()
+            hit = self._pick_trail_near(pos.x(), pos.y(), 10.0) if (replay_on or (event.modifiers() & Qt.AltModifier)) else None
+            if hit != self._hover_trail_pt:
+                self._hover_trail_pt = hit
+                if hit is not None:
+                    self.setCursor(Qt.PointingHandCursor)
+                else:
+                    self.unsetCursor()
+                self.update()
+
+    def leaveEvent(self, _event) -> None:  # noqa: N802
+        if self._hover_trail_pt is not None:
+            self._hover_trail_pt = None
+            self.unsetCursor()
             self.update()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -670,27 +720,55 @@ class PoseCanvasWidget(QWidget):
                 p.setPen(muted)
                 p.drawText(QPointF(x0 + ps[0] * 7.0, y0 + ps[1] * 7.0 + 3.0), _fmt_y(tv, span))
 
-        # Trails (frozen while paused so rotating camera preserves trajectory)
+        # Trails (live ring or exact timestamped Time Machine replay slice)
         now_t = time.monotonic()
         paused = bool(self._pv._paused)
+        replay_on, replay_t = self._pv.replay_state()
+        self._trail_pick_pts = []
         for idx, d, pos, _R, _wait in items:
             try:
                 tsec = min(60.0, max(0.1, float(str(d.get("trail", "1")) or "1")))
             except ValueError:
                 tsec = 1.0
-            tr = self._pv.obj_trails.setdefault(idx, deque())
-            if not paused:
-                tr.append((now_t, np.asarray(pos, dtype=float).copy()))
-                while tr and now_t - tr[0][0] > tsec:
-                    tr.popleft()
-            if len(tr) >= 2:
-                tc = QColor(d.get("trail_color") or PALETTE[idx % len(PALETTE)])
-                p.setPen(QPen(tc, 1.4))
-                pts_w = np.array([pp for _, pp in tr], dtype=np.float64)
-                pts_c = (pts_w - cam_center) @ R_ae_Tcam.T
-                sx_arr = cx + pts_c[:, 0] * scale
-                sy_arr = cy - pts_c[:, 2] * scale
-                p.drawPolyline(QPolygonF([QPointF(px, py) for px, py in zip(sx_arr.tolist(), sy_arr.tolist())]))
+            tc = QColor(d.get("trail_color") or PALETTE[idx % len(PALETTE)])
+            if replay_on and replay_t is not None:
+                pts_seq = self._pv.replay_trail_for(d, replay_t, tsec)
+                if len(pts_seq) >= 2:
+                    t_arr = [pt_t for pt_t, _ in pts_seq]
+                    pts_w = np.array([pp for _, pp in pts_seq], dtype=np.float64)
+                    pts_c = (pts_w - cam_center) @ R_ae_Tcam.T
+                    sx_arr = cx + pts_c[:, 0] * scale
+                    sy_arr = cy - pts_c[:, 2] * scale
+                    p.setPen(QPen(tc, 1.8))
+                    sxl = sx_arr.tolist()
+                    syl = sy_arr.tolist()
+                    p.drawPolyline(QPolygonF([QPointF(px, py) for px, py in zip(sxl, syl)]))
+                    for tk, pxk, pyk in zip(t_arr, sxl, syl):
+                        self._trail_pick_pts.append((idx, float(tk), float(pxk), float(pyk), tc))
+            else:
+                tr = self._pv.obj_trails.setdefault(idx, deque())
+                if not paused:
+                    tr.append((now_t, np.asarray(pos, dtype=float).copy()))
+                    while tr and now_t - tr[0][0] > tsec:
+                        tr.popleft()
+                if len(tr) >= 2:
+                    p.setPen(QPen(tc, 1.4))
+                    pts_w = np.array([pp for _, pp in tr], dtype=np.float64)
+                    pts_c = (pts_w - cam_center) @ R_ae_Tcam.T
+                    sx_arr = cx + pts_c[:, 0] * scale
+                    sy_arr = cy - pts_c[:, 2] * scale
+                    p.drawPolyline(QPolygonF([QPointF(px, py) for px, py in zip(sx_arr.tolist(), sy_arr.tolist())]))
+                live_t = self._pv.latest_watch_time(d)
+                if live_t is not None:
+                    pts_seq = self._pv.replay_trail_for(d, live_t, tsec)
+                    if pts_seq:
+                        t_arr = [pt_t for pt_t, _ in pts_seq]
+                        pts_w = np.array([pp for _, pp in pts_seq], dtype=np.float64)
+                        pts_c = (pts_w - cam_center) @ R_ae_Tcam.T
+                        sxl = (cx + pts_c[:, 0] * scale).tolist()
+                        syl = (cy - pts_c[:, 2] * scale).tolist()
+                        for tk, pxk, pyk in zip(t_arr, sxl, syl):
+                            self._trail_pick_pts.append((idx, float(tk), float(pxk), float(pyk), tc))
 
         light = np.array([0.35, -0.55, 0.75])
         light = light / np.linalg.norm(light)
@@ -1048,8 +1126,38 @@ class PoseCanvasWidget(QWidget):
             info = "空白 3D 坐标网格 · 右上角 ⚙ 姿态 + 添加物体，或右键变量绑定"
         if paused:
             info += " · 已暂停"
+        if replay_on and replay_t is not None:
+            info += f" · ⏱ 回放 {replay_t:.3f}s (点轨迹可反向定位波形)"
         if self._pv._mesh_pending:
             info += f" · 模型加载中 ({len(self._pv._mesh_pending)})…"
+
+        if self._hover_trail_pt is not None:
+            _hi_idx, ht, hx, hy, hcol = self._hover_trail_pt
+            p.save()
+            glow_h = QColor(hcol)
+            glow_h.setAlpha(115)
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow_h)
+            p.drawEllipse(QPointF(hx, hy), 9.0, 9.0)
+            p.setBrush(QColor("#C084FC" if cfg.get("theme", "dark") == "dark" else "#7C3AED"))
+            p.setPen(QPen(fg, 1.4))
+            p.drawEllipse(QPointF(hx, hy), 4.8, 4.8)
+            tip_txt = f"⏱ t = {ht:.3f}s"
+            tf = mono_font(8, QFont.Bold)
+            p.setFont(tf)
+            tfm = p.fontMetrics()
+            tw = tfm.horizontalAdvance(tip_txt) + 12.0
+            bx = max(8.0, min(float(w) - tw - 8.0, hx + 10.0))
+            by = max(8.0, hy - 22.0)
+            brect = QRectF(bx, by, tw, 18.0)
+            cbg = QColor(cfg.get("card_bg", "#1C212E" if cfg.get("theme", "dark") == "dark" else "#EDF0F7"))
+            cbg.setAlpha(235)
+            p.setBrush(cbg)
+            p.setPen(QPen(hcol, 1.0))
+            p.drawRoundedRect(brect, 6.0, 6.0)
+            p.setPen(fg)
+            p.drawText(brect, Qt.AlignCenter, tip_txt)
+            p.restore()
         fam = str(cfg.get("font_family") or default_ui_font_family())
         if self._font_info is None or self._font_info[0] != fam:
             self._font_info = (fam, QFont(fam, 9))
@@ -1078,6 +1186,9 @@ class PoseView(QWidget):
         on_fps: Callable[[int], None] | None = None,
         on_ensure_watch: Callable[[str], None] | None = None,
         on_watch_meta: Callable[[], None] | None = None,
+        get_watch_item: Callable[[str], object | None] | None = None,
+        get_replay_state: Callable[[], tuple[bool, float | None]] | None = None,
+        on_replay_seek: Callable[[float], None] | None = None,
         state: dict | None = None,
     ) -> None:
         super().__init__()
@@ -1089,6 +1200,9 @@ class PoseView(QWidget):
         self._log = log_fn
         self._on_ensure_watch = on_ensure_watch
         self._on_watch_meta = on_watch_meta
+        self._get_watch_item = get_watch_item
+        self._get_replay_state = get_replay_state
+        self._on_replay_seek = on_replay_seek
         self._last_bound: tuple[str, ...] = ()
 
         self.pose_R = None
@@ -1185,6 +1299,32 @@ class PoseView(QWidget):
         super().resizeEvent(event)
         self.canvas.setGeometry(self.rect())
         self._drawer_ctl.on_resize()
+
+    def replay_state(self) -> tuple[bool, float | None]:
+        if callable(self._get_replay_state):
+            return self._get_replay_state()
+        return False, None
+
+    def replay_trail_for(self, d: dict, t_end: float, trail_sec: float) -> list[tuple[float, np.ndarray]]:
+        if not callable(self._get_watch_item):
+            return []
+        return trail_points_at(self._get_watch_item, d, t_end, trail_sec)
+
+    def latest_watch_time(self, d: dict) -> float | None:
+        if not callable(self._get_watch_item):
+            return None
+        for key in ("px", "py", "pz", "m4"):
+            nm = str(d.get(key, "")).strip()
+            if not nm:
+                continue
+            it = self._get_watch_item(nm)
+            if it is not None and it.sample_count > 0:
+                return float(it.times_view()[-1])
+        return None
+
+    def seek_replay_time(self, t: float) -> None:
+        if callable(self._on_replay_seek):
+            self._on_replay_seek(float(t))
 
     def _toggle_drawer(self) -> None:
         self._drawer_ctl.toggle()

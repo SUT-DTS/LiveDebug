@@ -17,8 +17,10 @@ from PySide6.QtCore import (
     QTimer,
     QVariantAnimation,
 )
+import numpy as np
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QFontDatabase,
     QIcon,
     QKeySequence,
@@ -27,12 +29,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -65,6 +69,23 @@ from .core import (
     export_watch_csv,
     resolve_var,
     save_config,
+    values_at,
+    watch_time_bounds,
+)
+from .qt_theme import (
+    MONO_FONT_FALLBACK_CSS,
+    add_themed_submenu,
+    apply_qt_palette,
+    ask_save_file,
+    build_qss,
+    ensure_popup_filter,
+    hex_to_rgba,
+    invalidate_backdrop_caches,
+    make_pause_icon,
+    make_themed_menu,
+    mono_font,
+    show_message_box,
+    style_menu,
 )
 from .elfsyms import infer_dtype, list_symbols, load_dwarf_types
 from .qt_dialogs import (
@@ -77,18 +98,6 @@ from .qt_dialogs import (
 from .qt_hud import HudWatchOverlay
 from .qt_plots import FFTView, XYPlotView
 from .qt_pose import PoseView
-from .qt_theme import (
-    add_themed_submenu,
-    apply_qt_palette,
-    ask_save_file,
-    build_qss,
-    ensure_popup_filter,
-    invalidate_backdrop_caches,
-    make_pause_icon,
-    make_themed_menu,
-    show_message_box,
-    style_menu,
-)
 from .qt_wave import WaveView
 from .qt_workspace import SNAP_ZONES, WorkspaceStage, WorkspaceSubWindow
 from .updater import UpdateInfo, apply_update, check_for_updates, restart_application
@@ -152,6 +161,15 @@ class LiveDebugMainWindow(QWidget):
         self._taskbar_btns: dict[str, QPushButton] = {}
 
         self._log_anim: QVariantAnimation | None = None
+
+        self._replay_active = False
+        self._replay_t: float | None = None
+        self._replay_playing = False
+        self._replay_speed = 1.0
+        self._replay_last_wall = 0.0
+        self._replay_timer = QTimer(self)
+        self._replay_timer.setInterval(16)
+        self._replay_timer.timeout.connect(self._on_replay_timer)
 
         self._dwarf_result: dict = {}
         self._dwarf_done = threading.Event()
@@ -275,6 +293,15 @@ class LiveDebugMainWindow(QWidget):
         self.stop_btn.clicked.connect(self._stop_polling)
         tl.addWidget(self.stop_btn)
 
+        self.tm_btn = QPushButton("⏱ 时光机")
+        self.tm_btn.setObjectName("ghost")
+        self.tm_btn.setCheckable(True)
+        self.tm_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_btn.setCursor(Qt.PointingHandCursor)
+        self.tm_btn.setToolTip("打开/关闭 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」")
+        self.tm_btn.clicked.connect(self._toggle_replay_bar)
+        tl.addWidget(self.tm_btn)
+
         self.settings_btn = QPushButton("⚙")
         self.settings_btn.setObjectName("ghost")
         self.settings_btn.setFixedWidth(34)
@@ -308,6 +335,11 @@ class LiveDebugMainWindow(QWidget):
         self.hud.open_history_requested.connect(self._open_history)
         self.hud.export_csv_requested.connect(self._export_csv)
         outer.addWidget(self.stage, 1)
+
+        # 2.5 Time Machine (#18 Wave <-> 3D bidirectional timeline replay bar)
+        self.tm_bar = self._build_time_machine_bar()
+        self.tm_bar.setVisible(False)
+        outer.addWidget(self.tm_bar)
 
         # 3. Animated collapsible bottom log drawer
         self.log_drawer = QFrame()
@@ -515,6 +547,11 @@ class LiveDebugMainWindow(QWidget):
                 state=state if isinstance(state, dict) else {"vars": []},
                 per_window_vars=True,
             )
+            widget.canvas.on_replay_seek = lambda tm, c=widget.canvas: self._seek_replay_time(
+                tm, ensure_wave_visible=False, from_view=c
+            )
+            if self._replay_active and self._replay_t is not None:
+                widget.set_replay_state(True, self._replay_t, ensure_visible=True)
         elif kind == "pose":
             pose_state = state if isinstance(state, dict) else {"pose_objects": []}
             widget = PoseView(
@@ -527,6 +564,9 @@ class LiveDebugMainWindow(QWidget):
                 on_fps=self._on_pose_fps,
                 on_ensure_watch=self._ensure_watch_name,
                 on_watch_meta=self._sync_hud_and_views,
+                get_watch_item=self._get_watch_item,
+                get_replay_state=self._replay_state_tuple,
+                on_replay_seek=lambda tm: self._seek_replay_time(tm, ensure_wave_visible=True),
                 state=pose_state,
             )
             widget.set_paused(self._paused)
@@ -543,6 +583,8 @@ class LiveDebugMainWindow(QWidget):
                 ),
                 state=state if isinstance(state, dict) else {},
             )
+            if self._replay_active and self._replay_t is not None:
+                widget.set_replay_state(True, self._replay_t)
         elif kind == "fft":
             widget = FFTView(
                 get_watch=lambda: self.watch,
@@ -731,6 +773,7 @@ class LiveDebugMainWindow(QWidget):
             self._settings_dlg.sync_theme()
         self._update_status_bar()
         self._refresh_log_btn()
+        self._sync_tm_theme()
 
     # ------------------------------------------------------------------ Target & Logs
     def _refresh_target_pill(self) -> None:
@@ -786,6 +829,7 @@ class LiveDebugMainWindow(QWidget):
 
     def _clear_all_watches_and_views(self) -> None:
         """Clear watch list, sample history, DWARF child cache, and all component variable bindings."""
+        self._exit_replay(hide_bar=False)
         self._stop_polling()
         self._dwarf_timer.stop()
         self._dwarf_result = {}
@@ -1744,6 +1788,8 @@ class LiveDebugMainWindow(QWidget):
         name = (name or "").strip()
         if not name:
             return None
+        if self._replay_active and self._replay_t is not None:
+            return self._values_at_time(name, self._replay_t)
         if self._paused:
             if name in self._pose_var_cache:
                 return self._pose_var_cache[name]
@@ -1790,6 +1836,299 @@ class LiveDebugMainWindow(QWidget):
                 self._pose_var_cache[name] = it.last_vals
                 return it.last_vals
         return self._pose_var_cache.get(name)
+
+    # ------------------------------------------------------------------ Time Machine (#18)
+    def _build_time_machine_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("tmBar")
+        bar.setFixedHeight(42)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 4, 14, 4)
+        lay.setSpacing(8)
+
+        self.tm_badge = QLabel("LIVE")
+        self.tm_badge.setAlignment(Qt.AlignCenter)
+        self.tm_badge.setMinimumWidth(62)
+        lay.addWidget(self.tm_badge)
+
+        self.tm_prev_btn = QPushButton("⏮")
+        self.tm_prev_btn.setObjectName("ghost")
+        self.tm_prev_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_prev_btn.setFixedSize(28, 26)
+        self.tm_prev_btn.setToolTip("上一采样点")
+        self.tm_prev_btn.clicked.connect(lambda: self._step_replay_sample(-1))
+        lay.addWidget(self.tm_prev_btn)
+
+        self.tm_play_btn = QPushButton("▶")
+        self.tm_play_btn.setObjectName("primary")
+        self.tm_play_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_play_btn.setFixedSize(34, 26)
+        self.tm_play_btn.setToolTip("播放 / 暂停同步回放")
+        self.tm_play_btn.clicked.connect(self._toggle_replay_play)
+        lay.addWidget(self.tm_play_btn)
+
+        self.tm_next_btn = QPushButton("⏭")
+        self.tm_next_btn.setObjectName("ghost")
+        self.tm_next_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_next_btn.setFixedSize(28, 26)
+        self.tm_next_btn.setToolTip("下一采样点")
+        self.tm_next_btn.clicked.connect(lambda: self._step_replay_sample(1))
+        lay.addWidget(self.tm_next_btn)
+
+        self.tm_slider = QSlider(Qt.Horizontal)
+        self.tm_slider.setRange(0, 10000)
+        self.tm_slider.setFocusPolicy(Qt.NoFocus)
+        self.tm_slider.setToolTip("拖动定位波形与 3D 姿态全局回放时刻（也可在波形或 3D 轨迹上直接点选拖拽）")
+        self.tm_slider.valueChanged.connect(self._on_tm_slider_changed)
+        lay.addWidget(self.tm_slider, 1)
+
+        self.tm_time_lbl = QLabel("0.000s / 0.000s")
+        self.tm_time_lbl.setFont(mono_font(9, QFont.Bold))
+        self.tm_time_lbl.setMinimumWidth(148)
+        self.tm_time_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.tm_time_lbl)
+
+        self.tm_speed_cb = QComboBox()
+        self.tm_speed_cb.setFocusPolicy(Qt.NoFocus)
+        for lbl, spd in (("0.25×", 0.25), ("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0), ("5×", 5.0)):
+            self.tm_speed_cb.addItem(lbl, spd)
+        self.tm_speed_cb.setCurrentIndex(2)
+        self.tm_speed_cb.setFixedWidth(72)
+        self.tm_speed_cb.currentIndexChanged.connect(self._on_tm_speed_changed)
+        lay.addWidget(self.tm_speed_cb)
+
+        self.tm_live_btn = QPushButton("回到实时")
+        self.tm_live_btn.setObjectName("ghost")
+        self.tm_live_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_live_btn.setToolTip("退出历史回放并同步回最新实时样本")
+        self.tm_live_btn.clicked.connect(lambda: self._exit_replay(hide_bar=False))
+        lay.addWidget(self.tm_live_btn)
+
+        self.tm_close_btn = QPushButton("✕")
+        self.tm_close_btn.setObjectName("ghost")
+        self.tm_close_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_close_btn.setFixedSize(26, 26)
+        self.tm_close_btn.setToolTip("关闭时光机工具栏")
+        self.tm_close_btn.clicked.connect(lambda: self._exit_replay(hide_bar=True))
+        lay.addWidget(self.tm_close_btn)
+
+        self._sync_tm_theme()
+        return bar
+
+    def _sync_tm_theme(self) -> None:
+        if not hasattr(self, "tm_bar"):
+            return
+        cfg = self.cfg
+        is_dark = cfg.get("theme", "dark") == "dark"
+        bg = cfg.get("head_bg", "#191E2B" if is_dark else "#D5DBE8")
+        border = cfg.get("border", "#3E4761" if is_dark else "#9EA8BE")
+        self.tm_bar.setStyleSheet(
+            f"QFrame#tmBar {{ background-color: {bg}; border-top: 1px solid {border}; }}"
+        )
+        tm_col = "#C084FC" if is_dark else "#7C3AED"
+        if self._replay_active:
+            self.tm_badge.setText("REPLAY")
+            self.tm_badge.setStyleSheet(
+                f"font-size: 8pt; font-weight: 700; padding: 2px 7px; border-radius: 6px; "
+                f"color: {tm_col}; background-color: {hex_to_rgba(tm_col, 42)};"
+            )
+            self.tm_btn.setStyleSheet(
+                f"color: {tm_col}; background-color: {hex_to_rgba(tm_col, 34)}; font-weight: 700;"
+            )
+        else:
+            ok_col = cfg.get("ok", "#7AD49B")
+            self.tm_badge.setText("LIVE")
+            self.tm_badge.setStyleSheet(
+                f"font-size: 8pt; font-weight: 700; padding: 2px 7px; border-radius: 6px; "
+                f"color: {ok_col}; background-color: {hex_to_rgba(ok_col, 32)};"
+            )
+            self.tm_btn.setStyleSheet("")
+
+    def _get_watch_item(self, name: str) -> WatchItem | None:
+        nm = (name or "").strip()
+        if not nm:
+            return None
+        return next((w for w in self.watch if w.var.name == nm), None)
+
+    def _replay_state_tuple(self) -> tuple[bool, float | None]:
+        return (bool(self._replay_active and self._replay_t is not None), self._replay_t)
+
+    def _values_at_time(self, name: str, t: float):
+        it = self._get_watch_item(name)
+        if it is not None:
+            vals = values_at(it, t, interpolate=False)
+            if vals is not None:
+                return vals
+        return self._child_last_vals.get(name)
+
+    def _refresh_tm_controls(self) -> None:
+        bounds = watch_time_bounds(self.watch)
+        self.tm_play_btn.setText("⏸" if self._replay_playing else "▶")
+        if bounds is None:
+            self.tm_time_lbl.setText("0.000s / 0.000s")
+            self.tm_slider.blockSignals(True)
+            self.tm_slider.setValue(0)
+            self.tm_slider.blockSignals(False)
+            self._sync_tm_theme()
+            return
+        t0, t1 = bounds
+        cur_t = self._replay_t if (self._replay_active and self._replay_t is not None) else t1
+        cur_t = max(t0, min(t1, cur_t))
+        span = t1 - t0
+        sval = 10000 if span <= 1e-12 else int(round((cur_t - t0) / span * 10000.0))
+        self.tm_slider.blockSignals(True)
+        self.tm_slider.setValue(max(0, min(10000, sval)))
+        self.tm_slider.blockSignals(False)
+        self.tm_time_lbl.setText(f"{cur_t:.3f}s / {t1:.3f}s")
+        self._sync_tm_theme()
+
+    def _toggle_replay_bar(self) -> None:
+        want_open = self.tm_btn.isChecked()
+        if not want_open:
+            self._exit_replay(hide_bar=True)
+            return
+        self.tm_bar.setVisible(True)
+        bounds = watch_time_bounds(self.watch)
+        if bounds is not None and not self._replay_active:
+            self._seek_replay_time(bounds[1], ensure_wave_visible=True)
+        else:
+            self._refresh_tm_controls()
+
+    def _on_tm_slider_changed(self, value: int) -> None:
+        bounds = watch_time_bounds(self.watch)
+        if bounds is None:
+            return
+        t0, t1 = bounds
+        t = t0 + (t1 - t0) * (max(0, min(10000, int(value))) / 10000.0)
+        self._seek_replay_time(t, ensure_wave_visible=True)
+
+    def _on_tm_speed_changed(self) -> None:
+        spd = self.tm_speed_cb.currentData()
+        if spd is not None:
+            self._replay_speed = max(0.1, float(spd))
+
+    def _set_replay_playing(self, playing: bool) -> None:
+        want = bool(playing)
+        if want:
+            bounds = watch_time_bounds(self.watch)
+            if bounds is None:
+                self._log("暂无可回放的历史采样数据，请先点击「运行」采集", "info")
+                self._replay_playing = False
+                self._replay_timer.stop()
+                self._refresh_tm_controls()
+                return
+            if not self._replay_active or self._replay_t is None or self._replay_t >= bounds[1] - 1e-6:
+                self._seek_replay_time(bounds[0], ensure_wave_visible=True)
+            self._replay_playing = True
+            self._replay_last_wall = time.monotonic()
+            self._replay_timer.start()
+        else:
+            self._replay_playing = False
+            self._replay_timer.stop()
+        self._refresh_tm_controls()
+
+    def _toggle_replay_play(self) -> None:
+        self._set_replay_playing(not self._replay_playing)
+
+    def _step_replay_sample(self, direction: int) -> None:
+        self._set_replay_playing(False)
+        ref = max((w for w in self.watch if w.sample_count > 0), key=lambda w: w.sample_count, default=None)
+        if ref is None:
+            self._log("暂无可步进的历史采样点", "info")
+            return
+        ts = ref.times_view()
+        n = len(ts)
+        if n == 0:
+            return
+        cur_t = self._replay_t if (self._replay_active and self._replay_t is not None) else float(ts[-1])
+        if direction < 0:
+            idx = int(np.searchsorted(ts, cur_t, side="left")) - 1
+        else:
+            idx = int(np.searchsorted(ts, cur_t, side="right"))
+        idx = max(0, min(n - 1, idx))
+        self._seek_replay_time(float(ts[idx]), ensure_wave_visible=True)
+
+    def _seek_replay_time(
+        self,
+        t: float,
+        ensure_wave_visible: bool = True,
+        from_view: object | None = None,
+    ) -> None:
+        bounds = watch_time_bounds(self.watch)
+        if bounds is None:
+            self._log("暂无可回放的历史采样数据，请先点击「运行」采集一段波形", "info")
+            return
+        rt = max(bounds[0], min(bounds[1], float(t)))
+        self._replay_active = True
+        self._replay_t = rt
+        self.tm_bar.setVisible(True)
+        self.tm_btn.blockSignals(True)
+        self.tm_btn.setChecked(True)
+        self.tm_btn.blockSignals(False)
+        self._refresh_tm_controls()
+
+        for wv in self._all_views(WaveView):
+            wv.set_replay_state(
+                True, rt,
+                ensure_visible=(ensure_wave_visible and wv is not from_view and wv.canvas is not from_view),
+            )
+        for pv in self._all_views(PoseView):
+            pv.canvas.update()
+        for xv in self._all_views(XYPlotView):
+            xv.set_replay_state(True, rt)
+
+        by_name: dict = {}
+        c_snaps: list = []
+        for w in self.watch:
+            vals = values_at(w, rt, interpolate=False)
+            if vals is not None:
+                by_name[w.var.name] = (vals, b"")
+                if w.is_sub:
+                    c_snaps.append((w.var.name, vals, b""))
+        if by_name:
+            self.hud.update_values(by_name, c_snaps)
+
+    def _on_replay_timer(self) -> None:
+        if not self._replay_playing:
+            return
+        bounds = watch_time_bounds(self.watch)
+        if bounds is None:
+            self._set_replay_playing(False)
+            return
+        now = time.monotonic()
+        dt = max(0.001, min(0.1, now - self._replay_last_wall))
+        self._replay_last_wall = now
+        cur = bounds[0] if self._replay_t is None else self._replay_t
+        nxt = cur + dt * self._replay_speed
+        if nxt >= bounds[1]:
+            self._seek_replay_time(bounds[1], ensure_wave_visible=True)
+            self._set_replay_playing(False)
+            return
+        self._seek_replay_time(nxt, ensure_wave_visible=True)
+
+    def _exit_replay(self, hide_bar: bool = False) -> None:
+        self._replay_timer.stop()
+        self._replay_playing = False
+        was_active = self._replay_active
+        self._replay_active = False
+        self._replay_t = None
+        self._pose_var_cache.clear()
+        if hide_bar:
+            self.tm_bar.setVisible(False)
+            self.tm_btn.blockSignals(True)
+            self.tm_btn.setChecked(False)
+            self.tm_btn.blockSignals(False)
+        self._refresh_tm_controls()
+        if was_active:
+            for wv in self._all_views(WaveView):
+                wv.set_replay_state(False, None)
+            for xv in self._all_views(XYPlotView):
+                xv.set_replay_state(False, None)
+            for pv in self._all_views(PoseView):
+                pv.canvas.update()
+            by_name = {w.var.name: (w.last_vals, w.last_raw) for w in self.watch if w.last_vals or w.last_raw}
+            c_snaps = [(cid, vals, b"") for cid, vals in self._child_last_vals.items()]
+            self.hud.update_values(by_name, c_snaps)
 
     # ------------------------------------------------------------------ Polling
     def _flush_queued_batches(self) -> None:
@@ -2475,11 +2814,15 @@ class LiveDebugMainWindow(QWidget):
                 else:
                     self._child_last_vals.pop(cid, None)
             self._wave_dirty = True
-            self._pose_dirty = True
+            if not self._replay_active:
+                self._pose_dirty = True
             self._aux_dirty = True
             if now - self._last_hud_upd >= 1.0 / 30.0:
                 self._last_hud_upd = now
-                self.hud.update_values(last_by_name, last_children)
+                if self._replay_active:
+                    self._refresh_tm_controls()
+                else:
+                    self.hud.update_values(last_by_name, last_children)
 
         vis_wins = (
             self.stage.visible_windows()
@@ -2519,6 +2862,7 @@ class LiveDebugMainWindow(QWidget):
 
     # ------------------------------------------------------------------ Actions & Dialogs
     def _clear_plots(self) -> None:
+        self._exit_replay(hide_bar=False)
         for item in self.watch:
             item.clear_samples()
         self._pose_var_cache.clear()
@@ -2724,6 +3068,7 @@ class LiveDebugMainWindow(QWidget):
         self._settings_dlg.raise_()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._replay_timer.stop()
         self._stop_polling()
         self._dwarf_timer.stop()
         self._upd_timer.stop()

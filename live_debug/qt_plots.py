@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .core import WatchItem, _fmt_probe_val, _fmt_y
+from .core import WatchItem, _fmt_probe_val, _fmt_y, sample_at
 from .qt_theme import (
     RightDrawerController,
     choose_color_qt,
@@ -318,6 +318,8 @@ class XYPlotCanvasWidget(QWidget):
         self.color = "#8AB4F8"
         self.line_width = 2.0
 
+        self._replay_active: bool = False
+        self._replay_t: float | None = None
         self._frame_pix: QPixmap | None = None
         self._frame_key: tuple[int, int, float] = (0, 0, 1.0)
         self._paint_gen = 0
@@ -473,13 +475,29 @@ class XYPlotCanvasWidget(QWidget):
         p.setBrush(base_col)
         p.setPen(QPen(fg_col, 1.2))
         p.drawEllipse(QPointF(hx, hy), 4.0, 4.0)
+
+        rep_txt = ""
+        if self._replay_active and self._replay_t is not None:
+            rxv = sample_at(ix, self._replay_t, "线性")
+            ryv = sample_at(iy, self._replay_t, "线性")
+            if rxv is not None and ryv is not None and math.isfinite(rxv) and math.isfinite(ryv):
+                rpx = left + (rxv - xlo) / max(1e-12, xspan) * xw
+                rpy = top + (yhi - ryv) / max(1e-12, yspan) * yh
+                tm_col = QColor("#C084FC" if cfg.get("theme", "dark") == "dark" else "#7C3AED")
+                t_glow = QColor(tm_col)
+                t_glow.setAlpha(110)
+                p.setBrush(t_glow)
+                p.setPen(Qt.NoPen)
+                p.drawEllipse(QPointF(rpx, rpy), 9.0, 9.0)
+                p.setBrush(tm_col)
+                p.setPen(QPen(fg_col, 1.4))
+                p.drawEllipse(QPointF(rpx, rpy), 4.6, 4.6)
+                rep_txt = f"⏱ T={self._replay_t:.3f}s  X={rxv:.4g}  Y={ryv:.4g}"
         p.restore()
 
         p.setPen(muted_col)
-        p.drawText(
-            QPointF(left + 8, top + 14),
-            f"X: {self.x_var} ({xs[-1]:.4g})   Y: {self.y_var} ({ys[-1]:.4g})",
-        )
+        hdr_txt = rep_txt or f"X: {self.x_var} ({xs[-1]:.4g})   Y: {self.y_var} ({ys[-1]:.4g})"
+        p.drawText(QPointF(left + 8, top + 14), hdr_txt)
         p.end()
         self._paint_gen += 1
         sp = QPainter(self)
@@ -747,6 +765,11 @@ class XYPlotView(QWidget):
             return
         self.canvas.lock_bounds = True
         self.lock_chk.setChecked(True)
+        self.canvas.update()
+
+    def set_replay_state(self, active: bool, t: float | None) -> None:
+        self.canvas._replay_active = bool(active and t is not None)
+        self.canvas._replay_t = float(t) if (active and t is not None) else None
         self.canvas.update()
 
     def apply_theme(self) -> None:
@@ -1371,6 +1394,11 @@ class FFTView(QWidget):
         self.canvas.db_scale = self.db_chk.isChecked()
         self.canvas.remove_dc = self.dc_chk.isChecked()
         self.canvas.show_peaks = self.pk_chk.isChecked()
+        self.canvas.update()
+
+    def set_replay_state(self, active: bool, t: float | None) -> None:
+        self.canvas._replay_active = bool(active and t is not None)
+        self.canvas._replay_t = float(t) if (active and t is not None) else None
         self.canvas.update()
 
     def apply_theme(self) -> None:
