@@ -567,7 +567,7 @@ class WatchRowWidget(QFrame):
                     act.setCheckable(True)
                     act.setChecked(self._subplot_idx == s_idx)
         populate_pose_submenu(menu, lambda kind: self._on_bind_pose(kind, self.var), cfg=cfg)
-        if self._on_extra_menu is not None and not self.var.is_struct:
+        if self._on_extra_menu is not None:
             self._on_extra_menu(menu, self.var)
         if self._is_root:
             menu.addSeparator()

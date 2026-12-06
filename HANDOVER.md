@@ -1,6 +1,6 @@
 # 交接文档 — live-debug（J-Link 实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `3387587` 及本轮时光机交互重塑、顶边选框零残影与多主题毛玻璃全同步提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `239a0d4` 及本轮 `#16 CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump`，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **仓库目录**：`/home/oxide/live_debug_app`
 - **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
-- **当前代码基线**：`main` 分支基准提交 `3387587`（完成后已完成时光机无顶栏按钮自适应弹收重塑、顶边分屏选框残影消除、以及 12 套主题切换下 HUD 胶囊/设置窗口毛玻璃全链路同步修复并更新文档推送至 `origin/main`）
+- **当前代码基线**：`main` 分支基准提交 `239a0d4`（此前已完成 `#18` 时光机无顶栏按钮自适应弹收重塑、顶边分屏选框零残影、12 套主题毛玻璃全同步；本轮完成 `#16 CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump` 并更新文档推送至 `origin/main`）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -22,7 +22,7 @@
 
 ## 2. 功能与优化路线图总进度（对照 30 项规划表）
 
-> 对照此前整理的 30 项规划表，目前已彻底完成 **P0 全部 5 项（`#1`–`#5`）**、**P1 中的 `#6`、`#7`（含扩展拟合与频谱分析）、`#10`、`#11`、`#12`、`#13`**、**P2 独占特性 `#18`**，以及 **`#15` 的一半（Halt/Resume 内核暂停）**；并在路线图之外额外完成了**多窗口桌面工作区、3D 姿态渲染加速与异步加载、整体帧率深度优化、自定义桌面背景与毛玻璃实时透视同步、完整采集生命周期与全新启动/切换 ELF 隔离、启动自动检查更新、Windows 10/11 全链路适配与图形安装向导**。
+> 对照此前整理的 30 项规划表，目前已彻底完成 **P0 全部 5 项（`#1`–`#5`）**、**P1 中的 `#6`、`#7`（含扩展拟合与频谱分析）、`#10`、`#11`、`#12`、`#13`、`#16`**、**P2 独占特性 `#18`**，以及 **`#15` 的一半（Halt/Resume 内核暂停）**；并在路线图之外额外完成了**多窗口桌面工作区、3D 姿态渲染加速与异步加载、整体帧率深度优化、自定义桌面背景与毛玻璃实时透视同步、完整采集生命周期与全新启动/切换 ELF 隔离、启动自动检查更新、Windows 10/11 全链路适配与图形安装向导**。
 
 | 编号 | 类别 | 功能 / 优化项 | 状态 | 说明与对应 Commit / 模块 |
 | :-: | :--- | :--- | :---: | :--- |
@@ -41,7 +41,7 @@
 | **#13** | 符号内存 | 多进制与特殊格式显示（Hex / Bin / ASCII / Q-format） | **已完成** | [backend.py](live_debug/backend.py) `format_var_values` / `parse_formatted_value`；[core.py](live_debug/core.py) `WatchItem.set_display_format` 无损保留原始值并缩放曲线；HUD / 历史表 / 写回全链路联动 |
 | **#14** | 调参交互 | 安全调参面板（滑块 / `+/-` 步进 / Toggle / 硬限幅） | **未开始** | 替代双击文本改写，支持上下限保护与参数回滚 |
 | **#15** | 底层调试 | 内核控制（Halt / Run / Reset）+ HardFault 诊断 | **部分完成** | **已完成 Halt / Resume**：真机调用 `jlink.halt()`/`jlink.restart()` 与读取 `R15 PC`，Mock 冻结内部仿真时钟并按 `_t0 = now - _last_sample_t` 无断层续采（`0e5b941`）；**未完成**：单发 Reset（Run/Halt）与 HardFault `CFSR/HFSR/MMFAR/BFAR/PC/LR` 栈帧及 ELF 符号诊断 |
-| **#16** | 底层调试 | CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump | **未开始** | 待新增 `.svd` 解析及任意 RAM/Flash 十六进制监视窗口 |
+| **#16** | 底层调试 | CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump | **已完成** | [svd.py](live_debug/svd.py) 完整 XML 解析（`derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 标识与 `build_mock_svd_device()`）；[qt_mem_svd.py](live_debug/qt_mem_svd.py) `SvdPeripheralView`（逐寄存器安全读、跳过 `WO`/`readAction` 副作用寄存器、RMW 写回、跳转到内存）与 `MemoryHexView`（`8/16/32-bit` LE、`128B–4KB` 分页、符号/`*ptr` 定位、变动字节高亮、原地写入、`.bin`/`.txt` 导出）；[backend.py](live_debug/backend.py) Mock 外设模型（`RCC`/`GPIOA`/`TIM1`/`USART1`）与重叠写入修复；[qt_hud.py](live_debug/qt_hud.py)/[qt_app.py](live_debug/qt_app.py) HUD 右键直达内存视图 |
 | **#17** | 工程效率 | ELF 自动监听热重载 + 多工程 Profile + 离线回放 | **未开始** | 待新增 `.elf` 文件变更监听、`.livedebug` 工程配置与 CSV 离线回放 |
 | **#18** | 独家壁垒 | 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」 | **已完成** | [core.py](live_debug/core.py) 精确历史取值与轨迹切片 `values_at`/`watch_time_bounds`/`trail_points_at`；[qt_app.py](live_debug/qt_app.py) 暂停/停止自动弹出全局回放栏、恢复/运行自动收起（顶栏 `make_play_icon`/`make_pause_icon`/`make_step_icon` 矢量胶囊控制与单「收起」键）；[qt_wave.py](live_debug/qt_wave.py) `⏱` 游标与 `Alt+左键`/中键菜单同步拖放；[qt_pose.py](live_debug/qt_pose.py) 历史轨迹点悬停时间戳徽章与点击/`Alt+左键`反向定位波形；[qt_plots.py](live_debug/qt_plots.py) XY 相图回放游标点与 HUD 同步读数 |
 | **#19** | 独家壁垒 | 免 ROS「URDF 多连杆关节树」DWARF 直驱数字孪生 | **未开始** | 扩展 [qt_pose.py](live_debug/qt_pose.py) 多关节运动学链 |
@@ -83,22 +83,24 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **27,283 行 Python 代码**（核心包 22,372 行 + 测试 4,911 行）。
+目前 `live_debug/` 与 `tests/` 合计 **29,708 行 Python 代码**（核心包 **24,312** 行 + 测试 **5,396** 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
 | 文件 | 行数 | 核心职责与主要类/符号 |
 | :--- | :---: | :--- |
-| [core.py](live_debug/core.py) | 2588 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容）；DWARF 结构体/数组/指针/位域/枚举成员展开 `children_of` / `resolve_var`；`WatchItem`（环形+归档+金字塔+`set_display_format` Q-format 缩放）；`decimate_watch_item`；时光机历史查找与轨迹重建 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合 `fit_interval_curve`；CSV 导出 |
-| [backend.py](live_debug/backend.py) | 1430 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`）与 Windows/Linux `JLinkBackend`（HSS + SWD + Halt/Resume） |
+| [core.py](live_debug/core.py) | 2588 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容、含 `last_dir_svd`）；DWARF 结构体/数组/指针/位域/枚举成员展开 `children_of` / `resolve_var`；`WatchItem`（环形+归档+金字塔+`set_display_format` Q-format 缩放）；`decimate_watch_item`；时光机历史查找与轨迹重建 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合 `fit_interval_curve`；CSV 导出 |
+| [backend.py](live_debug/backend.py) | 1471 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15` 与 `_seed_demo_peripherals()` 模拟 `RCC`/`GPIOA`/`TIM1`/`USART1` 及重叠内存写修复）与 Windows/Linux `JLinkBackend`（HSS + SWD + MMIO 边界保护 + Halt/Resume） |
 | [elfsyms.py](live_debug/elfsyms.py) | 461 | `Symbol`、`TypeNode`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`infer_dtype` |
+| [svd.py](live_debug/svd.py) | 708 | 标准 CMSIS-SVD XML 解析器（`SvdDevice`/`SvdPeripheral`/`SvdRegister`/`SvdField`/`parse_svd_xml`/`load_svd_file`，支持 `derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 与枚举解码）、位域 RMW 编解码 `extract_field`/`apply_field_write` 及内置 `build_mock_svd_device()` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 3115 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由与多窗口布局 |
+| [qt_app.py](live_debug/qt_app.py) | 3258 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与 HUD 右键内存跳转 `_inspect_var_memory` |
 | [qt_workspace.py](live_debug/qt_workspace.py) | 1188 | `WorkspaceStage`（含主题签名全同步 `backdrop_sig`、无残影 `_SnapPreviewOverlay`/`_TopSnapBar` 贴靠预览、`_geom_anim_active`/`_bulk_anim_active` 快照过渡调度）与 `WorkspaceSubWindow` |
 | [qt_wave.py](live_debug/qt_wave.py) | 2712 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
 | [qt_plots.py](live_debug/qt_plots.py) | 1418 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
 | [qt_pose.py](live_debug/qt_pose.py) | 2173 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪、时光机历史轨迹切片渲染与鼠标悬停/点击反向定位波形，及平滑透视缓存 |
-| [qt_hud.py](live_debug/qt_hud.py) | 1157 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`retainSizeWhenHidden` 防遮挡行内写入、显式主题样式重刷、右键格式/枚举/3D 绑定、单驱动折叠动画） |
+| [qt_mem_svd.py](live_debug/qt_mem_svd.py) | 1048 | `#16` 工作区组件：`SvdPeripheralView`（外设筛选、MMIO 逐寄存器安全读与 `WO`/`readAction` 跳过、1-bit 翻转/枚举/RMW 写入与差异高亮、跳转内存）与 `MemoryHexView`（`8/16/32-bit` LE、`128B–4KB` 分页、符号/`*ptr` 跳转、ASCII 列、delta 高亮、双击写回与 `.bin`/`.txt` 导出） |
+| [qt_hud.py](live_debug/qt_hud.py) | 1157 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`retainSizeWhenHidden` 防遮挡行内写入、显式主题样式重刷、右键格式/枚举/3D 绑定/内存视图跳转、单驱动折叠动画） |
 | [qt_dialogs.py](live_debug/qt_dialogs.py) | 2621 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`（支持多进制/Enum/Q-format 渲染）、`SettingsDialog`（应用/取消隔离与即时毛玻璃同步）、`CurveFitDialog`、`IntervalSpectrumDialog`、`UpdateDialog` |
 | [qt_theme.py](live_debug/qt_theme.py) | 2187 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、全链路 `_FROST_EPOCH`/`clear_frosted_cache`/`repolish_widget_tree`、`make_pause_icon`/`make_play_icon`/`make_step_icon`、LRU 底图缓存与 `paint_cached_canvas_frame` |
 | [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
@@ -116,6 +118,7 @@
 | [test_mesh3mf.py](tests/test_mesh3mf.py) | 129 | 3MF 解析与顶点聚类抽稀、缓存逻辑 |
 | [test_pose.py](tests/test_pose.py) | 84 | 欧拉角/四元数矩阵转换与姿态绑定 |
 | [test_sampling_engine.py](tests/test_sampling_engine.py) | 249 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义 |
+| [test_svd_and_mem.py](tests/test_svd_and_mem.py) | 485 | `#16` SVD 解析（`derivedFrom`/`<dim>`/`cluster`/3 种位域/`readAction`）、`SvdPeripheralView` MMIO 安全读与 RMW 写回、`MemoryHexView` 多位宽/delta 高亮/单元写回/`.bin`&`.txt` 导出，以及主窗 HUD 指针跳转/预设恢复/断连清理集成测试 |
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
 | [test_symbols_formats_and_anims.py](tests/test_symbols_formats_and_anims.py) | 362 | GCC DWARF-4/2 真实 ELF 指针环/位域/枚举解析、动态指针追踪与防野指针、RMW 位域写入、多进制/Q15 曲线缩放及 `DialogOpenAnimator` |
 | [test_time_machine.py](tests/test_time_machine.py) | 250 | `#18` 时光机：向量历史查找、`px/py/pz` 与 `m4` 历史轨迹切片、Wave↔3D 姿态↔XY↔HUD 双向同步、暂停/停止自动弹出与恢复/收起及矢量图标校验 |
@@ -135,7 +138,8 @@
 8. `0e5b941` / `9c8c4a3`：主背景无条纹抖动与缩放接缝修复、桌面背景页、`#15` Halt/Resume 内核暂停
 9. `6129138` / `3899003` / `c30b9e9`：自动检查更新、Windows 10/11 适配、图形安装器与 Inno Setup 脚本
 10. `4bff7c5` / `c37d651` / `e959890`：全新启动与切换 ELF 隔离、窗口序号复用、设置点击「应用」生效、毛玻璃动态透视同步、弹窗平滑动效、`#11`–`#13` 符号/格式增强、HUD 内联改值不遮挡与动效帧率全链路优化
-11. `3387587` & 本轮提交：完成 **`#18` 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」**，随后重塑为暂停/停止自动弹收矢量回放栏、修复顶边选框拖影残留与 12 套主题切换下 HUD 胶囊/设置窗毛玻璃同步问题
+11. `3387587` / `239a0d4`：完成 **`#18` 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」**，随后重塑为暂停/停止自动弹收矢量回放栏、修复顶边选框拖影残留与 12 套主题切换下 HUD 胶囊/设置窗毛玻璃同步问题
+12. 本轮提交：完成 **`#16` CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump**（`svd.py` 解析与 RMW 编解码、`SvdPeripheralView` 安全跳读与按位改写、`MemoryHexView` 多位宽/delta 高亮/导出，以及 HUD 右键变量/指针目标直达内存监视）
 
 ---
 
@@ -200,6 +204,11 @@
    - `_SnapPreviewOverlay` 与 `_TopSnapBar` 均限制在 `WorkspaceStage` 可见坐标内并主动失效旧矩形脏区，且预览层置于拖动子窗口下方（`stackUnder(sub)`），避免 X11 分数缩放下触发顶边选框产生拖影。
    - `repolish_widget_tree` 中必须显式调用 `QWidget.update(w)` 而非 `w.update()`（因为 `QComboBox` 下拉使用的 `QListView` / `QAbstractItemView` 将 `update()` 重载为接收 `QModelIndex`）。
 
+5. **CMSIS-SVD 外设 MMIO 安全防护与 Memory Hex 联动注意**：
+   - `SvdPeripheralView.refresh_registers()` 逐寄存器独立按 exact 宽度调用 `_read_mem(reg.addr, reg.size_bytes)`，绝不跨越外设地址空洞合并读块，并默认跳过 `WO`/`WO1` 只写及带有 SVD `readAction`（如 `USART1->DR` 读清零/出队 FIFO）的寄存器，避免自动轮询破坏硬件状态；开启「含读副作用」或右键「单次读取」方可执行明确单读。
+   - `LiveDebugMainWindow._resolve_ptr_safe()` 同时区分已解引用动态成员（`var.is_dynamic_ptr`，走 `resolve_pointer_var_addr`）与顶层指针变量本身（`var.is_ptr`，读取 4B 指针槽位并经 `is_valid_pointer_addr` 校验），从而在 `MemoryHexView` 下拉与 HUD 右键「在内存监视中查看」中准确跳转至 `*demo_ptr` 指向的 RAM 结构体地址（`0x2000_03C0`），并提供「查看指针自身地址」直达 `0x2000_0800`。
+   - `MockBackend.write()` 已支持跨现有稀疏块边界的区间写回；`LiveDebugMainWindow._stop_session()` 与 `_apply_workspace_preset()` 切换/断开时显式调用开放中 `SvdPeripheralView` / `MemoryHexView` 的 `cleanup()` 并关闭 `auto_chk`，杜绝残留轮询定时器。
+
 ---
 
 ## 5. 当前验证状态
@@ -209,10 +218,10 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **83 项** 自动化测试通过（0 失败，0 跳过）；另在 `DISPLAY=:1` 实窗桌面完成顶边选框 0 残影像素、多主题切换 HUD/设置实时刷新及暂停/停止/恢复时光机交互冒烟验证通过。
+- 最近一次实测已确认全部 **89 项** 自动化测试通过（0 失败，0 跳过）；另在 `DISPLAY=:1` 实窗桌面完成 `#16` SVD 按位 RMW、`USART1->DR` `readAction` 防护、Hex `8/32-bit` 切换、单元写回与 `*demo_ptr` 跳转冒烟验证，以及此前顶边选框 0 残影、多主题同步与时光机交互验证通过。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
-1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）以及真机多级指针/位域在线写回表现。
+1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。
 2. **跨平台打包验证**：`make app`（PyInstaller）与 `packaging/windows_installer.iss`（Inno Setup）成品在实体 Windows / Linux 桌面环境的安装、自更新与运行时验证。
 
 ---
@@ -223,13 +232,13 @@ QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover
 1. **完成 `#15` 剩余一半：MCU Reset（Run/Halt）与 HardFault 一键诊断**
    - 在 `Backend` / `JLinkBackend`（及 `MockBackend` 模拟桩）补充单片机复位能力与界面单发复位入口（区分 Reset & Run 与 Reset & Halt）；
    - 新增 HardFault 现场读取与诊断：读取 Cortex-M `CFSR`、`HFSR`、`MMFAR`、`BFAR` 及异常压栈帧（`PC`、`LR` 等），结合已加载 `.elf` 的 DWARF/符号表解析所在函数与源码位置，给出可读故障报告。
-2. **真实 J-Link 实体芯片回归验证**：验证 `#1`–`#3`、`#11`–`#13`、`#15`（Halt / Resume / Reset）及高刷连续采集的稳定性。
+2. **真实 J-Link 实体芯片回归验证**：验证 `#1`–`#3`、`#11`–`#13`、`#15`（Halt / Resume / Reset）、`#16` SVD 外设寄存器安全读写及高刷连续采集的稳定性。
 
 ### 中期高价值 P1 功能补齐（建议顺序）
 3. **`#8` 示波器 Trigger 触发与 Pre-Trigger 预触发冻结**：利用现有 `WatchItem` 环形缓冲能力，在采集引擎后置触发判断状态机（上升沿/下降沿/阈值/简单表达式），触发后采集完后窗长度即自动冻结并定位到触发零点。
 4. **`#9` 虚拟数学通道（Math Channels）**：基于安全 AST 表达式求值支持多变量运算、滤波与微积分，并直接参与波形绘制、XY 相图、FFT 与 A/B 统计拟合。
 5. **`#14` 安全调参面板**：提供步进微调、硬限幅上下限防飞车与一键回滚。
-6. **`#16` CMSIS-SVD 外设寄存器视图 & Memory Hex Dump** 与 **`#17` ELF 热重载 / `.livedebug` 工程文件 / 离线 CSV 回放**。
+6. **`#17` ELF 自动监听热重载 / `.livedebug` 工程文件 / 离线 CSV 回放**。
 
 ### 长期壁垒 P2 & 架构扩展 P3
 8. **P2 波形+3D 独家协同功能**：

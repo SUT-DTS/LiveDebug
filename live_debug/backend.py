@@ -870,6 +870,33 @@ class MockBackend:
         qvar = Var("demo_q15", 0x2000_08C0, 2, "i16", 1, fmt="q15")
         self._vars[qvar.name] = qvar
         self._mem[qvar.addr] = bytearray(pack_value(qvar, [16384]))
+        self._seed_demo_peripherals()
+
+    def _seed_demo_peripherals(self) -> None:
+        """Seed STM32F4-style MMIO registers matching ``svd.build_mock_svd_device()``."""
+        regs = {
+            # RCC
+            0x4002_3800: 0x0303_7583,
+            0x4002_3808: 0x0000_940A,
+            0x4002_3830: 0x0020_0001,
+            # GPIOA
+            0x4002_0000: 0xA800_0005,
+            0x4002_0010: 0x0000_0001,
+            0x4002_0014: 0x0000_0001,
+            # TIM1
+            0x4001_0000: 0x0001,
+            0x4001_0024: 0x0000,
+            0x4001_0028: 0x00A7,
+            0x4001_002C: 0x03E7,
+            0x4001_0034: 0x01F4,
+            0x4001_0038: 0x00FA,
+            # USART1
+            0x4001_1000: 0x00C0,
+            0x4001_1004: 0x0041,
+            0x4001_1008: 0x02D9,
+        }
+        for addr, val in regs.items():
+            self._mem[addr] = bytearray(struct.pack("<I", val))
 
     def add_symbol(self, name: str, addr: int, dtype: str, count: int) -> None:
         var = Var(name, addr, count * _SIZES[dtype], dtype, count)
@@ -969,6 +996,12 @@ class MockBackend:
         qv = self._vars.get("demo_q15")
         if qv is not None:
             struct.pack_into("<h", self._mem[qv.addr], 0, int(round(16384.0 * math.sin(2.0 * math.pi * 1.5 * t))))
+        tim1_cr1 = self._mem.get(0x4001_0000)
+        tim1_cnt = self._mem.get(0x4001_0024)
+        tim1_arr = self._mem.get(0x4001_002C)
+        if tim1_cr1 is not None and tim1_cnt is not None and (struct.unpack_from("<I", tim1_cr1, 0)[0] & 1):
+            arr_val = max(1, (struct.unpack_from("<I", tim1_arr, 0)[0] & 0xFFFF) if tim1_arr else 999)
+            struct.pack_into("<I", tim1_cnt, 0, int(t * 250) % (arr_val + 1))
 
         # Multi-frequency sines, multi-tone superpositions & classic test waveforms
         tau = 2.0 * math.pi
@@ -1026,10 +1059,18 @@ class MockBackend:
         if buf is not None and len(buf) >= len(data):
             buf[: len(data)] = data
             return
+        wrote_any = False
+        end = addr + len(data)
         for a, b in self._mem.items():
-            if a <= addr and addr + len(data) <= a + len(b):
-                off = addr - a
-                b[off : off + len(data)] = data
+            ov_lo = max(addr, a)
+            ov_hi = min(end, a + len(b))
+            if ov_hi > ov_lo:
+                b[ov_lo - a : ov_hi - a] = data[ov_lo - addr : ov_hi - addr]
+                wrote_any = True
+        if wrote_any:
+            # If the write extended beyond existing sparse chunks, store trailing remainder cleanly
+            covered_end = max(a + len(b) for a, b in self._mem.items() if max(addr, a) < min(end, a + len(b)))
+            if covered_end >= end:
                 return
         self._mem[addr] = bytearray(data)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import queue
+import struct
 import threading
 import time
 from pathlib import Path
@@ -53,6 +54,7 @@ from .backend import (
     coalesce_read_regions,
     format_values,
     format_var_values,
+    is_valid_pointer_addr,
     pack_value,
     parse_formatted_value,
     resolve_pointer_var_addr,
@@ -99,6 +101,7 @@ from .qt_dialogs import (
     UpdateDialog,
 )
 from .qt_hud import HudWatchOverlay
+from .qt_mem_svd import MemoryHexView, SvdPeripheralView
 from .qt_plots import FFTView, XYPlotView
 from .qt_pose import PoseView
 from .qt_wave import WaveView
@@ -160,7 +163,7 @@ class LiveDebugMainWindow(QWidget):
         self._aux_dirty = False
         self._log_visible = False
         self._log_unread_warn = False
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
         self._taskbar_btns: dict[str, QPushButton] = {}
 
         self._log_anim: QVariantAnimation | None = None
@@ -445,7 +448,7 @@ class LiveDebugMainWindow(QWidget):
             if not isinstance(rec, dict):
                 continue
             kind = str(rec.get("kind", ""))
-            if kind not in ("wave", "pose", "xy", "fft"):
+            if kind not in ("wave", "pose", "xy", "fft", "svd", "mem"):
                 continue
             fr = rec.get("float_rect")
             rect = QRectF(*fr).toRect() if isinstance(fr, list) and len(fr) == 4 else None
@@ -474,14 +477,21 @@ class LiveDebugMainWindow(QWidget):
         # Always launch with a clean default workspace & empty watch state (no cross-run leftovers).
         self.cfg["workspace_windows"] = []
         self.cfg["active_preset"] = ""
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
         self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
         self._rebuild_taskbar()
         self._sync_hud_and_views()
 
     def _next_win_tag_title(self, kind: str) -> tuple[str, str, str]:
-        prefix_map = {"wave": "波", "pose": "3D", "xy": "XY", "fft": "FFT"}
-        name_map = {"wave": "波形", "pose": "3D 姿态", "xy": "XY 相图", "fft": "FFT 频谱"}
+        prefix_map = {"wave": "波", "pose": "3D", "xy": "XY", "fft": "FFT", "svd": "SVD", "mem": "内存"}
+        name_map = {
+            "wave": "波形",
+            "pose": "3D 姿态",
+            "xy": "XY 相图",
+            "fft": "FFT 频谱",
+            "svd": "外设寄存器",
+            "mem": "内存监视",
+        }
         used_tags = {sw.short_tag for sw in self.stage.windows}
         used_ids = {sw.win_id for sw in self.stage.windows}
         used_titles = {sw.title for sw in self.stage.windows}
@@ -589,6 +599,35 @@ class LiveDebugMainWindow(QWidget):
                 on_ensure_watch=self._ensure_watch_name,
                 state=state if isinstance(state, dict) else {"vars": []},
             )
+        elif kind == "svd":
+            svd_state = state if isinstance(state, dict) else {}
+            widget = SvdPeripheralView(
+                get_cfg=lambda: self.cfg,
+                is_connected=self._backend_connected,
+                read_mem=self._backend_read,
+                write_mem=self._backend_write,
+                last_dir=self._last_dir,
+                remember_dir=self._remember_dir,
+                log_fn=self._log,
+                on_jump_mem=self._jump_to_memory,
+                state=svd_state,
+            )
+        elif kind == "mem":
+            mem_state = state if isinstance(state, dict) else {}
+            widget = MemoryHexView(
+                get_cfg=lambda: self.cfg,
+                is_connected=self._backend_connected,
+                read_mem=self._backend_read,
+                write_mem=self._backend_write,
+                get_symbols=self._symbol_map,
+                resolve_ptr_addr=self._resolve_ptr_safe,
+                last_dir=self._last_dir,
+                remember_dir=self._remember_dir,
+                log_fn=self._log,
+                state=mem_state,
+            )
+            if not mem_state and self._backend_connected():
+                widget.refresh_memory()
         else:
             raise ValueError(f"Unknown component kind: {kind}")
 
@@ -666,6 +705,9 @@ class LiveDebugMainWindow(QWidget):
         menu.addAction("🧊 3D 姿态", lambda: self._spawn_component("pose"))
         menu.addAction("🎯 XY 相图", lambda: self._spawn_component("xy"))
         menu.addAction("📊 FFT 频谱", lambda: self._spawn_component("fft"))
+        menu.addSeparator()
+        menu.addAction("🔧 外设寄存器 (SVD)", lambda: self._spawn_component("svd"))
+        menu.addAction("🧱 内存监视 (Hex)", lambda: self._spawn_component("mem"))
         if len(self.stage.windows) >= 1:
             menu.addSeparator()
             tmenu = add_themed_submenu(menu, "📐 窗口分屏整理", self.cfg)
@@ -762,6 +804,10 @@ class LiveDebugMainWindow(QWidget):
             xv.apply_theme()
         for fv in self._all_views(FFTView):
             fv.apply_theme()
+        for sv in self._all_views(SvdPeripheralView):
+            sv.apply_theme()
+        for mv in self._all_views(MemoryHexView):
+            mv.apply_theme()
         self._rebuild_taskbar()
         self.update()
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
@@ -996,7 +1042,10 @@ class LiveDebugMainWindow(QWidget):
         if self.mock_mode:
             mock = MockBackend()
             self.symbols = [
-                Var(v.name, v.addr, v.size, v.dtype, v.count, is_struct=v.is_struct, layout=v.layout)
+                replace(
+                    v,
+                    enum_map=dict(v.enum_map) if v.enum_map else None,
+                )
                 for v in mock.symbols.values()
             ]
         elif self.elf_path and Path(self.elf_path).is_file():
@@ -1007,6 +1056,8 @@ class LiveDebugMainWindow(QWidget):
                 ]
             except Exception as exc:  # noqa: BLE001
                 self._log(f"预设加载 ELF 符号失败: {exc}", "warn")
+        for mv in self._all_views(MemoryHexView):
+            mv.refresh_symbol_choices()
 
     def _apply_workspace_preset(self, name: str) -> None:
         presets = self.cfg.get("presets") or {}
@@ -1071,8 +1122,14 @@ class LiveDebugMainWindow(QWidget):
             self.watch = new_watch
         self._color_idx = max(self._color_idx, len(new_watch))
 
+        for sw in list(self.stage.windows):
+            if hasattr(sw.content, "cleanup"):
+                try:
+                    sw.content.cleanup()
+                except Exception:  # noqa: BLE001
+                    pass
         self.stage.clear_all_windows()
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
         win_recs = preset.get("windows") or []
         if isinstance(win_recs, list) and win_recs:
             self._restore_window_list(win_recs, animate=False)
@@ -1293,6 +1350,67 @@ class LiveDebugMainWindow(QWidget):
             self._log(f"连接失败: {exc}", "error")
             show_message_box(self, "critical", "连接失败", str(exc))
 
+    def _backend_connected(self) -> bool:
+        be = self.backend
+        return be is not None and bool(be.connected)
+
+    def _backend_read(self, addr: int, size: int) -> bytes:
+        be = self.backend
+        if be is None or not be.connected:
+            raise RuntimeError("设备未连接")
+        return be.read(addr, size)
+
+    def _backend_write(self, addr: int, data: bytes) -> None:
+        be = self.backend
+        if be is None or not be.connected:
+            raise RuntimeError("设备未连接")
+        be.write(addr, data)
+
+    def _symbol_map(self) -> dict[str, Var]:
+        return {v.name: v for v in self.symbols}
+
+    def _resolve_ptr_safe(self, var: Var) -> int | None:
+        be = self.backend
+        if be is None or not be.connected:
+            return None
+        try:
+            if var.is_dynamic_ptr:
+                return resolve_pointer_var_addr(var, be.read)
+            if var.is_ptr:
+                raw = be.read(var.addr, 4)
+                if len(raw) < 4:
+                    return None
+                ptr_val = struct.unpack("<I", raw[:4])[0]
+                return ptr_val if is_valid_pointer_addr(ptr_val) else None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _jump_to_memory(self, addr: int, label: str = "") -> None:
+        sw = None
+        aw = self.stage.active_window()
+        if aw is not None and isinstance(aw.content, MemoryHexView):
+            sw = aw
+        else:
+            wins = self._all_subwindows(MemoryHexView)
+            if wins:
+                sw = wins[0]
+        if sw is None:
+            sw = self._spawn_component("mem")
+        self.stage.focus_window(sw.win_id)
+        if isinstance(sw.content, MemoryHexView):
+            sw.content.jump_to(addr, label)
+
+    def _inspect_var_memory(self, var: Var) -> None:
+        target_addr = var.addr
+        label = var.name
+        if (var.is_dynamic_ptr or var.is_ptr) and self._backend_connected():
+            resolved = self._resolve_ptr_safe(var)
+            if resolved is not None:
+                target_addr = resolved
+                label = var.name if var.is_dynamic_ptr else f"*{var.name}"
+        self._jump_to_memory(target_addr, label)
+
     def _load_symbols_from_backend(self) -> None:
         self.symbols = []
         if isinstance(self.backend, MockBackend):
@@ -1313,6 +1431,13 @@ class LiveDebugMainWindow(QWidget):
             pv.refresh_symbol_choices()
         for xv in self._all_views(XYPlotView):
             xv.refresh_symbol_choices()
+        for mv in self._all_views(MemoryHexView):
+            mv.refresh_symbol_choices()
+            if self._backend_connected():
+                mv.refresh_memory()
+        if self._backend_connected():
+            for sv in self._all_views(SvdPeripheralView):
+                sv.refresh_registers()
 
     def _start_dwarf_loader(self, elf_path: str) -> None:
         self._dwarf_result = {}
@@ -1425,6 +1550,8 @@ class LiveDebugMainWindow(QWidget):
             pv.refresh_symbol_choices()
         for xv in self._all_views(XYPlotView):
             xv.refresh_symbol_choices()
+        for mv in self._all_views(MemoryHexView):
+            mv.refresh_symbol_choices()
 
     # ------------------------------------------------------------------ Watch management
     def _use_archive(self) -> bool:
@@ -1695,47 +1822,57 @@ class LiveDebugMainWindow(QWidget):
             wv.canvas.update()
 
     def _populate_hud_extra_menu(self, menu: QMenu, var: Var) -> None:
-        w_wins = self._all_subwindows(WaveView)
-        if w_wins:
-            wmenu = add_themed_submenu(menu, "在波形窗口显示", self.cfg)
-            for sw in w_wins:
-                wv: WaveView = sw.content
-                in_win = (wv.canvas.selected_vars is None) or (var.name in wv.canvas.selected_vars)
+        added_plot_sub = False
+        if not var.is_struct:
+            w_wins = self._all_subwindows(WaveView)
+            if w_wins:
+                added_plot_sub = True
+                wmenu = add_themed_submenu(menu, "在波形窗口显示", self.cfg)
+                for sw in w_wins:
+                    wv: WaveView = sw.content
+                    in_win = (wv.canvas.selected_vars is None) or (var.name in wv.canvas.selected_vars)
 
-                def _toggle_w(checked=in_win, view=wv, vn=var.name):
-                    if checked:
-                        view.remove_var(vn)
-                    else:
-                        view.add_var(vn)
+                    def _toggle_w(checked=in_win, view=wv, vn=var.name):
+                        if checked:
+                            view.remove_var(vn)
+                        else:
+                            view.add_var(vn)
 
-                act = wmenu.addAction(sw.short_tag, _toggle_w)
-                act.setCheckable(True)
-                act.setChecked(in_win)
-        f_wins = self._all_subwindows(FFTView)
-        if f_wins:
-            fmenu = add_themed_submenu(menu, "在 FFT 频谱显示", self.cfg)
-            for sw in f_wins:
-                fv: FFTView = sw.content
-                in_f = var.name in fv.canvas.selected_vars
-                act = fmenu.addAction(
-                    sw.short_tag,
-                    lambda checked=False, view=fv, vn=var.name: view.add_var(vn) if checked else view.remove_var(vn),
-                )
-                act.setCheckable(True)
-                act.setChecked(in_f)
-        x_wins = self._all_subwindows(XYPlotView)
-        if x_wins:
-            xmenu = add_themed_submenu(menu, "分配到 XY 相图", self.cfg)
-            for sw in x_wins:
-                xv: XYPlotView = sw.content
-                xmenu.addAction(
-                    f"{sw.short_tag} · 设为 X 轴",
-                    lambda _chk=False, view=xv, vn=var.name: view.set_x_var(vn),
-                )
-                xmenu.addAction(
-                    f"{sw.short_tag} · 设为 Y 轴",
-                    lambda _chk=False, view=xv, vn=var.name: view.set_y_var(vn),
-                )
+                    act = wmenu.addAction(sw.short_tag, _toggle_w)
+                    act.setCheckable(True)
+                    act.setChecked(in_win)
+            f_wins = self._all_subwindows(FFTView)
+            if f_wins:
+                added_plot_sub = True
+                fmenu = add_themed_submenu(menu, "在 FFT 频谱显示", self.cfg)
+                for sw in f_wins:
+                    fv: FFTView = sw.content
+                    in_f = var.name in fv.canvas.selected_vars
+                    act = fmenu.addAction(
+                        sw.short_tag,
+                        lambda checked=False, view=fv, vn=var.name: view.add_var(vn) if checked else view.remove_var(vn),
+                    )
+                    act.setCheckable(True)
+                    act.setChecked(in_f)
+            x_wins = self._all_subwindows(XYPlotView)
+            if x_wins:
+                added_plot_sub = True
+                xmenu = add_themed_submenu(menu, "分配到 XY 相图", self.cfg)
+                for sw in x_wins:
+                    xv: XYPlotView = sw.content
+                    xmenu.addAction(
+                        f"{sw.short_tag} · 设为 X 轴",
+                        lambda _chk=False, view=xv, vn=var.name: view.set_x_var(vn),
+                    )
+                    xmenu.addAction(
+                        f"{sw.short_tag} · 设为 Y 轴",
+                        lambda _chk=False, view=xv, vn=var.name: view.set_y_var(vn),
+                    )
+        if added_plot_sub:
+            menu.addSeparator()
+        menu.addAction("🧱 在内存监视中查看", lambda _chk=False, v=var: self._inspect_var_memory(v))
+        if var.is_ptr and not var.is_dynamic_ptr:
+            menu.addAction("📍 查看指针自身地址", lambda _chk=False, v=var: self._jump_to_memory(v.addr, v.name))
 
     def _write_var_value(self, var: Var, text: str) -> None:
         if self.backend is None or not self.backend.connected:
@@ -2308,6 +2445,12 @@ class LiveDebugMainWindow(QWidget):
 
     def _stop_session(self) -> None:
         self._stop_polling()
+        for sv in self._all_views(SvdPeripheralView):
+            sv.cleanup()
+            sv.auto_chk.setChecked(False)
+        for mv in self._all_views(MemoryHexView):
+            mv.cleanup()
+            mv.auto_chk.setChecked(False)
         self._pose_var_cache.clear()
         self._child_last_vals.clear()
         if self.backend is not None:
