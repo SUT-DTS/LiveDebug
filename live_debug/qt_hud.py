@@ -7,10 +7,10 @@ from typing import Callable
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
-    QParallelAnimationGroup,
     QPoint,
-    QPropertyAnimation,
+    QRect,
     Qt,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtWidgets import (
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 
 from .backend import DISPLAY_FORMATS, Var, format_var_values
 from .core import WatchItem, children_of, expandable, type_label
@@ -153,6 +153,7 @@ class WatchRowWidget(QFrame):
         self._win_tags: tuple[str, ...] = ()
         self._has_win_tags = False
         self._editing = False
+        self._inline_editor: QLineEdit | None = None
         self._last_raw_val = ""
         self._last_elided_val = "—"
         self._row_press_gpos: QPoint | None = None
@@ -204,6 +205,9 @@ class WatchRowWidget(QFrame):
         self.val_lbl = QLabel("—")
         self.val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.val_lbl.setFixedWidth(84)
+        vsp = self.val_lbl.sizePolicy()
+        vsp.setRetainSizeWhenHidden(True)
+        self.val_lbl.setSizePolicy(vsp)
         self.val_lbl.setStyleSheet(
             f"font-family: {MONO_FONT_FALLBACK_CSS};"
             "font-weight: 600; font-size: 9pt;"
@@ -365,16 +369,26 @@ class WatchRowWidget(QFrame):
                 self.val_lbl.setText(elided)
 
     def enterEvent(self, _event) -> None:  # noqa: N802
+        if self._editing:
+            return
         if self.vis_btn is not None:
             self.vis_btn.setVisible(True)
         if self.del_btn is not None:
             self.del_btn.setVisible(True)
 
     def leaveEvent(self, _event) -> None:  # noqa: N802
+        if self._editing:
+            return
         if self.vis_btn is not None:
             self.vis_btn.setVisible(False)
         if self.del_btn is not None:
             self.del_btn.setVisible(False)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        ed = getattr(self, "_inline_editor", None)
+        if ed is not None and self._editing:
+            ed.setGeometry(self._inline_edit_rect())
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton and self._is_root and not self._editing and self._on_row_drag is not None:
@@ -417,20 +431,54 @@ class WatchRowWidget(QFrame):
             self._row_dragging = False
             self.start_inline_edit()
 
+    def _inline_edit_rect(self) -> QRect:
+        """Return a safe edit rect matching the value column without touching name, tags, or icons."""
+        g = self.val_lbl.geometry()
+        fm = self.name_lbl.fontMetrics()
+        name_text_w = min(self.name_lbl.width(), fm.horizontalAdvance(self.name_lbl.text()))
+        min_left = self.bar.geometry().right() + 6
+        min_left = max(min_left, self.name_lbl.x() + name_text_w + 8)
+        if self.tag_lbl.isVisible():
+            min_left = max(min_left, self.tag_lbl.geometry().right() + 6)
+
+        right_lim = g.right()
+        for btn in (self.vis_btn, self.del_btn, self.obs_btn):
+            if btn is not None and btn.isVisible():
+                right_lim = min(right_lim, btn.x() - 4)
+        if right_lim <= min_left:
+            right_lim = g.right()
+
+        want_w = max(g.width(), 104)
+        edit_x = max(min_left, min(g.x(), right_lim - want_w))
+        edit_w = max(48, right_lim - edit_x + 1)
+        return QRect(edit_x, 3, edit_w, max(18, self.height() - 6))
+
     def start_inline_edit(self) -> None:
         if self.var.is_struct or self._editing:
             return
         self._editing = True
+        self.val_lbl.setVisible(False)
+
+        cfg = self._get_cfg()
+        eb = cfg.get("entry_bg", "#23293A")
+        fg = cfg.get("fg", "#E6EAF4")
+        ac = cfg.get("accent", "#8AB4F8")
         ed = QLineEdit(self)
+        ed.setStyleSheet(
+            f"QLineEdit {{ background-color: {eb}; color: {fg}; border: 1.5px solid {ac}; "
+            f"border-radius: 8px; padding: 0px 6px; "
+            f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt; font-weight: 600; }}"
+        )
         cur = (self._last_raw_val or self.val_lbl.text()).strip()
         if cur in ("—", "NULL"):
             cur = ""
         ed.setText(cur.strip("[]"))
         ed.selectAll()
-        g = self.val_lbl.geometry()
-        ed.setGeometry(max(g.x() - 32, 32), 3, max(g.width() + 32, 92), self.height() - 6)
+        ed.setGeometry(self._inline_edit_rect())
+        ed.raise_()
         ed.show()
         ed.setFocus()
+        self._inline_editor = ed
 
         done = {"v": False}
 
@@ -440,8 +488,15 @@ class WatchRowWidget(QFrame):
             done["v"] = True
             txt = ed.text()
             self._editing = False
+            self._inline_editor = None
             self._last_raw_val = ""
             ed.deleteLater()
+            self.val_lbl.setVisible(True)
+            hovered = self.underMouse()
+            if self.vis_btn is not None:
+                self.vis_btn.setVisible(hovered)
+            if self.del_btn is not None:
+                self.del_btn.setVisible(hovered)
             if commit and txt.strip():
                 self._on_write(self.var, txt)
 
@@ -570,7 +625,9 @@ class HudWatchOverlay(QFrame):
         self._sub_watches: dict[str, WatchItem] = {}
         self._win_tags_map: dict[str, list[str]] = {}
         self._has_win_tags = False
-        self._anim: QParallelAnimationGroup | None = None
+        self._anim: QVariantAnimation | None = None
+        self._collapse_anim_active = False
+        self._collapse_glass_pix: QPixmap | None = None
         cfg0 = get_cfg()
         hx0, hy0 = int(cfg0.get("hud_x", -1)), int(cfg0.get("hud_y", -1))
         self._custom_pos: tuple[int, int] | None = (hx0, hy0) if (hx0 >= 0 and hy0 >= 0) else None
@@ -673,6 +730,15 @@ class HudWatchOverlay(QFrame):
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
+        anim_pix = self._collapse_glass_pix
+        if self._collapse_anim_active and anim_pix is not None and not anim_pix.isNull():
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            path = QPainterPath()
+            path.addRoundedRect(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0), 16.0, 16.0)
+            p.setClipPath(path)
+            p.drawPixmap(self.rect(), anim_pix)
+            return
         backdrop = self.parentWidget()
         paint_frosted_glass(
             self,
@@ -785,6 +851,8 @@ class HudWatchOverlay(QFrame):
             self.body.setVisible(True)
 
         if not self._get_cfg().get("animations", True):
+            self._collapse_anim_active = False
+            self._collapse_glass_pix = None
             self.body.setVisible(not self._collapsed)
             self.reposition()
             return
@@ -792,28 +860,37 @@ class HudWatchOverlay(QFrame):
         if self._anim is not None:
             self._anim.stop()
         cur_w, cur_h = self.width(), self.height()
-        grp = QParallelAnimationGroup(self)
-        for prop, start, end in (
-            (b"minimumWidth", cur_w, tw),
-            (b"maximumWidth", cur_w, tw),
-            (b"minimumHeight", cur_h, th),
-            (b"maximumHeight", cur_h, th),
-        ):
-            anim = QPropertyAnimation(self, prop)
-            anim.setDuration(180)
-            anim.setStartValue(start)
-            anim.setEndValue(end)
-            anim.setEasingCurve(QEasingCurve.OutCubic)
-            grp.addAnimation(anim)
+        p_cached = getattr(self, "_frosted_panel_cache", None)
+        if p_cached is not None and isinstance(p_cached[1], QPixmap) and not p_cached[1].isNull():
+            self._collapse_glass_pix = p_cached[1]
+            self._collapse_anim_active = True
+        else:
+            self._collapse_glass_pix = None
+            self._collapse_anim_active = False
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def on_step(frac) -> None:
+            t = float(frac)
+            iw = max(1, int(round(cur_w + (tw - cur_w) * t)))
+            ih = max(1, int(round(cur_h + (th - cur_h) * t)))
+            self.setFixedSize(iw, ih)
 
         def on_done() -> None:
+            self._collapse_anim_active = False
+            self._collapse_glass_pix = None
             if self._collapsed:
                 self.body.setVisible(False)
             self.reposition()
 
-        grp.finished.connect(on_done)
-        self._anim = grp
-        grp.start()
+        anim.valueChanged.connect(on_step)
+        anim.finished.connect(on_done)
+        self._anim = anim
+        anim.start()
 
     def reposition(self) -> None:
         p = self.parentWidget()

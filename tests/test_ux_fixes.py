@@ -11,10 +11,11 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from live_debug.backend import Var
-from live_debug.core import build_initial_config, save_config
+from live_debug.core import build_initial_config, resolve_var, save_config
 from live_debug.qt_app import LiveDebugMainWindow
 from live_debug.qt_dialogs import SettingsDialog
 from live_debug.qt_theme import _backdrop_state_sig, invalidate_backdrop_caches
@@ -209,6 +210,140 @@ class TestUxFixes(unittest.TestCase):
             if prev_cache is not None:
                 self.assertNotEqual(prev_cache[0], new_cache[0])
             sdlg.close()
+        finally:
+            win.close()
+
+    def test_hud_inline_edit_never_overlaps_var_name_or_tags(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            win.resize(1100, 700)
+            win.show()
+            win.mock_mode = True
+            win._toggle_connect()
+            self.qapp.processEvents()
+
+            rpy = resolve_var("rpy_x", win.symbols)
+            pid = resolve_var("demo_pid", win.symbols)
+            self.assertIsNotNone(rpy)
+            self.assertIsNotNone(pid)
+            win._add_watch(rpy)
+            win._add_watch(pid)
+            self.qapp.processEvents()
+
+            row = win.hud._root_rows["rpy_x"]
+            self.assertTrue(row.tag_lbl.isVisible())
+            row.start_inline_edit()
+            self.qapp.processEvents()
+
+            ed = row._inline_editor
+            self.assertIsNotNone(ed)
+            self.assertTrue(ed.isVisible())
+            self.assertFalse(row.val_lbl.isVisible())
+            name_used_right = row.name_lbl.x() + min(
+                row.name_lbl.width(), row.name_lbl.fontMetrics().horizontalAdvance(row.name_lbl.text())
+            )
+            self.assertGreater(ed.geometry().left(), row.tag_lbl.geometry().right())
+            self.assertGreater(ed.geometry().left(), name_used_right)
+            self.assertLessEqual(ed.geometry().right(), row.rect().right())
+
+            # Even if row is hovered (vis_btn/del_btn visible), editor must stay clear of 波1 & buttons
+            QTest.keyClick(ed, Qt.Key_Escape)
+            self.qapp.processEvents()
+            self.assertTrue(row.val_lbl.isVisible())
+            row.vis_btn.setVisible(True)
+            row.del_btn.setVisible(True)
+            self.qapp.processEvents()
+            row.start_inline_edit()
+            self.qapp.processEvents()
+            ed2 = row._inline_editor
+            self.assertIsNotNone(ed2)
+            self.assertGreater(ed2.geometry().left(), row.tag_lbl.geometry().right())
+            self.assertLess(ed2.geometry().right(), row.vis_btn.geometry().left())
+            QTest.keyClick(ed2, Qt.Key_Escape)
+            self.qapp.processEvents()
+
+            # Child row keeps obs_btn visible cleanly to the right of the editor
+            prow = win.hud._root_rows["demo_pid"]
+            win.hud._toggle_expand(pid, prow)
+            self.qapp.processEvents()
+            crow = win.hud._all_child_by_name["demo_pid.Kp"]
+            crow.start_inline_edit()
+            self.qapp.processEvents()
+            ced = crow._inline_editor
+            self.assertIsNotNone(ced)
+            self.assertTrue(crow.obs_btn.isVisible())
+            self.assertLess(ced.geometry().right(), crow.obs_btn.geometry().left())
+            QTest.keyClick(ced, Qt.Key_Escape)
+            self.qapp.processEvents()
+        finally:
+            win.close()
+
+    def test_animations_fast_path_drawer_hud_and_workspace(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = True
+            win.resize(1100, 700)
+            win.show()
+            self.qapp.processEvents()
+
+            wv = win.wave_view
+            self.assertIsNotNone(wv)
+            wv.canvas.repaint()
+            self.qapp.processEvents()
+
+            # Right drawer animation caches frosted glass slice once & avoids QSS thrashing
+            ctl = wv._drawer_ctl
+            ctl.toggle()
+            self.assertTrue(ctl.drawer._anim_glass_active)
+            self.assertIsNotNone(ctl.drawer._anim_glass_pix)
+            t_end = time.monotonic() + 0.5
+            while ctl._anim is not None and ctl._anim.state() != 0 and time.monotonic() < t_end:
+                self.qapp.processEvents()
+                time.sleep(0.01)
+            self.qapp.processEvents()
+            self.assertFalse(ctl.drawer._anim_glass_active)
+
+            # HUD collapse animation uses cached frosted panel & completes cleanly
+            win.hud.repaint()
+            win.hud.toggle_collapse()
+            self.assertIsNotNone(win.hud._collapse_glass_pix)
+            t_end = time.monotonic() + 0.5
+            while win.hud._anim is not None and win.hud._anim.state() != 0 and time.monotonic() < t_end:
+                self.qapp.processEvents()
+                time.sleep(0.01)
+            self.qapp.processEvents()
+            self.assertFalse(win.hud._collapse_anim_active)
+            self.assertFalse(win.hud.body.isVisible())
+            win.hud.toggle_collapse()
+            t_end = time.monotonic() + 0.5
+            while win.hud._anim is not None and win.hud._anim.state() != 0 and time.monotonic() < t_end:
+                self.qapp.processEvents()
+                time.sleep(0.01)
+            self.qapp.processEvents()
+            self.assertTrue(win.hud.body.isVisible())
+
+            # Subwindow geometry animation uses cached canvas blit without rebuilding _frame_pix mid-flight
+            sub = win.stage.windows[0]
+            old_frame = wv.canvas._frame_pix
+            win.stage.minimize_window(sub.win_id)
+            self.assertTrue(sub._geom_anim_active)
+            win.stage.repaint()
+            t_end = time.monotonic() + 0.5
+            while sub._geom_anim_active and time.monotonic() < t_end:
+                self.qapp.processEvents()
+                time.sleep(0.01)
+            self.qapp.processEvents()
+            self.assertFalse(sub._geom_anim_active)
+            self.assertTrue(sub.minimized)
+            win.stage.restore_window(sub.win_id)
+            t_end = time.monotonic() + 0.5
+            while sub._geom_anim_active and time.monotonic() < t_end:
+                self.qapp.processEvents()
+                time.sleep(0.01)
+            self.qapp.processEvents()
+            self.assertFalse(sub.minimized)
+            self.assertIsNotNone(old_frame)
         finally:
             win.close()
 

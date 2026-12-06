@@ -28,9 +28,10 @@ from .qt_theme import (
     RightDrawerController,
     choose_color_qt,
     hex_to_rgba,
-    is_frosted_grab,
+    is_widget_geom_animating,
     make_themed_menu,
     mono_font,
+    paint_cached_canvas_frame,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -327,16 +328,14 @@ class XYPlotCanvasWidget(QWidget):
         w, h = self.width(), self.height()
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
-        f_key = (pw, ph, round(dpr, 2))
-        if is_frosted_grab() and self._frame_pix is not None and self._frame_key == f_key:
-            sp = QPainter(self)
-            sp.drawPixmap(0, 0, self._frame_pix)
+        if paint_cached_canvas_frame(self, pw, ph, dpr):
             return
         cfg = self._get_cfg()
+        anim_fast = is_widget_geom_animating(self, for_backdrop=True)
         prepare_canvas_frame_pix(self, cfg, pw, ph, dpr)
         p = QPainter(self._frame_pix)
         p.setRenderHint(QPainter.Antialiasing, True)
-        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
         if w < 80 or h < 80:
             p.end()
             sp = QPainter(self)
@@ -896,16 +895,14 @@ class FFTCanvasWidget(QWidget):
         w, h = self.width(), self.height()
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
-        f_key = (pw, ph, round(dpr, 2))
-        if is_frosted_grab() and self._frame_pix is not None and self._frame_key == f_key:
-            sp = QPainter(self)
-            sp.drawPixmap(0, 0, self._frame_pix)
+        if paint_cached_canvas_frame(self, pw, ph, dpr):
             return
         cfg = self._get_cfg()
+        anim_fast = is_widget_geom_animating(self, for_backdrop=True)
         prepare_canvas_frame_pix(self, cfg, pw, ph, dpr)
         p = QPainter(self._frame_pix)
         p.setRenderHint(QPainter.Antialiasing, True)
-        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
         if w < 80 or h < 80:
             p.end()
             sp = QPainter(self)

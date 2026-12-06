@@ -62,9 +62,10 @@ from .qt_theme import (
     RightDrawerController,
     choose_color_qt,
     hex_to_rgba,
-    is_frosted_grab,
+    is_widget_geom_animating,
     make_themed_menu,
     mono_font,
+    paint_cached_canvas_frame,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -1033,19 +1034,17 @@ class WaveCanvasWidget(QWidget):
         w, h = self.width(), self.height()
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
-        f_key = (pw, ph, round(dpr, 2))
-        if is_frosted_grab() and self._frame_pix is not None and self._frame_key == f_key:
-            sp = QPainter(self)
-            sp.drawPixmap(0, 0, self._frame_pix)
+        if paint_cached_canvas_frame(self, pw, ph, dpr):
             return
 
         cfg = self._get_cfg()
         translucent = int(cfg.get("bg_win_opacity", 100)) < 100
+        anim_fast = is_widget_geom_animating(self, for_backdrop=True)
         prepare_canvas_frame_pix(self, cfg, pw, ph, dpr)
         if w < 80 or h < 80:
             p = QPainter(self._frame_pix)
             p.setRenderHint(QPainter.Antialiasing, True)
-            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
             p.end()
             sp = QPainter(self)
             sp.drawPixmap(0, 0, self._frame_pix)
@@ -1065,7 +1064,7 @@ class WaveCanvasWidget(QWidget):
         if not items:
             p = QPainter(self._frame_pix)
             p.setRenderHint(QPainter.Antialiasing, True)
-            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
             self._marker_badges.clear()
             self._emit_cursor_stats(items=[], force=False)
             k_sub = max(1, min(4, int(self.subplot_count)))
@@ -1286,13 +1285,13 @@ class WaveCanvasWidget(QWidget):
         grid_sig = _build_grid_tags_sig()
         p = QPainter(self._frame_pix)
         p.setRenderHint(QPainter.Antialiasing, True)
-        if not translucent:
+        if not translucent and not anim_fast:
             if self._grid_base_pix is None or self._grid_base_key != grid_sig:
                 bpix = QPixmap(pw, ph)
                 bpix.setDevicePixelRatio(dpr)
                 gp = QPainter(bpix)
                 gp.setRenderHint(QPainter.Antialiasing, True)
-                paint_canvas_backdrop(gp, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+                paint_canvas_backdrop(gp, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=False)
                 _paint_grid_and_yticks(gp)
                 gp.end()
                 self._grid_base_pix = bpix
@@ -1301,9 +1300,10 @@ class WaveCanvasWidget(QWidget):
             p.drawPixmap(QPoint(0, 0), self._grid_base_pix)
             p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         else:
-            self._grid_base_pix = None
-            self._grid_base_key = None
-            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+            if not anim_fast:
+                self._grid_base_pix = None
+                self._grid_base_key = None
+            paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
             _paint_grid_and_yticks(p)
 
         p.setFont(axis_font)

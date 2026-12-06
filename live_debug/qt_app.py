@@ -11,12 +11,11 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve,
-    QParallelAnimationGroup,
-    QPropertyAnimation,
     QRectF,
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
 )
 from PySide6.QtGui import (
     QColor,
@@ -152,7 +151,7 @@ class LiveDebugMainWindow(QWidget):
         self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0}
         self._taskbar_btns: dict[str, QPushButton] = {}
 
-        self._log_anim: QParallelAnimationGroup | None = None
+        self._log_anim: QVariantAnimation | None = None
 
         self._dwarf_result: dict = {}
         self._dwarf_done = threading.Event()
@@ -1093,8 +1092,8 @@ class LiveDebugMainWindow(QWidget):
         self._refresh_log_btn()
 
         if not self.cfg.get("animations", True):
-            self.log_drawer.setMinimumHeight(target_h)
-            self.log_drawer.setMaximumHeight(target_h)
+            self.stage._bulk_anim_active = False
+            self.log_drawer.setFixedHeight(target_h)
             self.log_drawer.setVisible(self._log_visible)
             QTimer.singleShot(0, self.hud.reposition)
             return
@@ -1102,24 +1101,31 @@ class LiveDebugMainWindow(QWidget):
         if self._log_anim is not None:
             self._log_anim.stop()
         cur_h = self.log_drawer.height() if self.log_drawer.isVisible() else 0
-        grp = QParallelAnimationGroup(self)
-        for prop in (b"minimumHeight", b"maximumHeight"):
-            anim = QPropertyAnimation(self.log_drawer, prop)
-            anim.setDuration(180)
-            anim.setStartValue(cur_h)
-            anim.setEndValue(target_h)
-            anim.setEasingCurve(QEasingCurve.OutCubic)
-            anim.valueChanged.connect(lambda _v: self.hud.reposition())
-            grp.addAnimation(anim)
+        self.stage._bulk_anim_active = True
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setStartValue(cur_h)
+        anim.setEndValue(target_h)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def on_step(val) -> None:
+            self.log_drawer.setFixedHeight(max(0, int(val)))
+            self.hud.reposition()
 
         def on_done() -> None:
+            self.stage._bulk_anim_active = False
             if not self._log_visible:
                 self.log_drawer.setVisible(False)
             self.hud.reposition()
+            for w in self.stage.windows:
+                c = getattr(w.content, "canvas", None)
+                if c is not None:
+                    c.update()
 
-        grp.finished.connect(on_done)
-        self._log_anim = grp
-        grp.start()
+        anim.valueChanged.connect(on_step)
+        anim.finished.connect(on_done)
+        self._log_anim = anim
+        anim.start()
 
     def _refresh_log_btn(self) -> None:
         if self._log_visible:

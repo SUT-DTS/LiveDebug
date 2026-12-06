@@ -123,6 +123,21 @@ _BG_IMG_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 _STATIC_GLASS_PIX_CACHE: dict[tuple, QPixmap] = {}
 
 
+def _lru_get(cache: dict, key: tuple):
+    val = cache.get(key)
+    if val is not None:
+        cache[key] = cache.pop(key)
+    return val
+
+
+def _lru_put(cache: dict, key: tuple, val, limit: int) -> None:
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = val
+
+
 _FROST_THROTTLE: dict[int, tuple[tuple, int, float]] = {}
 _FROST_EPOCH: int = 1
 
@@ -157,6 +172,39 @@ def invalidate_backdrop_caches() -> None:
 def is_frosted_grab() -> bool:
     """Return True while paint_frosted_glass is capturing a backdrop snapshot."""
     return _FROSTED_GRAB_DEPTH > 0
+
+
+def is_widget_geom_animating(widget: QWidget | None, for_backdrop: bool = False) -> bool:
+    """Return True while ``widget`` or an enclosing subwindow/stage runs geometry animation."""
+    cur = widget
+    for _ in range(6):
+        if cur is None:
+            return False
+        if getattr(cur, "_geom_anim_active", False) or getattr(cur, "_bulk_anim_active", False):
+            return True
+        if for_backdrop and getattr(cur, "_resize_gstart", None) is not None:
+            return True
+        cur = cur.parentWidget()
+    return False
+
+
+def paint_cached_canvas_frame(widget: QWidget, pw: int, ph: int, dpr: float) -> bool:
+    """Fast-blit cached ``_frame_pix`` during frosted capture or active geometry animation."""
+    fpix = getattr(widget, "_frame_pix", None)
+    if fpix is None or fpix.isNull():
+        return False
+    f_key = (pw, ph, round(dpr, 2))
+    stored_key = getattr(widget, "_frame_key", ())
+    if is_frosted_grab() and isinstance(stored_key, tuple) and stored_key[:3] == f_key:
+        sp = QPainter(widget)
+        sp.drawPixmap(0, 0, fpix)
+        return True
+    if is_widget_geom_animating(widget):
+        sp = QPainter(widget)
+        sp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        sp.drawPixmap(widget.rect(), fpix)
+        return True
+    return False
 
 
 def _backdrop_state_sig(backdrop: QWidget | None) -> tuple:
@@ -498,7 +546,7 @@ def paint_frosted_glass(
         dev = painter.device()
         dpr = float(dev.devicePixelRatioF()) if dev is not None and hasattr(dev, "devicePixelRatioF") else 1.0
         g_key = (w_i, h_i, round(dpr, 2), is_dark, side_src, tint_src, base_src, round(radius, 1), bool(round_right), bool(popup))
-        g_cached = _STATIC_GLASS_PIX_CACHE.get(g_key)
+        g_cached = _lru_get(_STATIC_GLASS_PIX_CACHE, g_key)
         if g_cached is not None:
             painter.drawPixmap(QPoint(0, 0), g_cached)
             return
@@ -607,9 +655,7 @@ def paint_frosted_glass(
         gp = QPainter(gpix)
         _paint_glass_layers(gp, draw_backdrop=False)
         gp.end()
-        if len(_STATIC_GLASS_PIX_CACHE) >= 32:
-            _STATIC_GLASS_PIX_CACHE.clear()
-        _STATIC_GLASS_PIX_CACHE[g_key] = gpix
+        _lru_put(_STATIC_GLASS_PIX_CACHE, g_key, gpix, 48)
         painter.drawPixmap(QPoint(0, 0), gpix)
         return
 
@@ -749,9 +795,7 @@ def _get_processed_bg_array(
     raw = np.frombuffer(rgba_img.constBits(), dtype=np.uint8, count=ph * bpl)
     arr = raw.reshape(ph, bpl)[:, : pw * 4].reshape(ph, pw, 4).astype(np.float32)
     res = (np.ascontiguousarray(arr[:, :, :3]), np.ascontiguousarray(arr[:, :, 3:4] * (1.0 / 255.0)))
-    if len(_BG_IMG_CACHE) >= 4:
-        _BG_IMG_CACHE.clear()
-    _BG_IMG_CACHE[key] = res
+    _lru_put(_BG_IMG_CACHE, key, res, 6)
     return res
 
 
@@ -788,7 +832,37 @@ def _draw_backdrop_pixmap(
     painter.restore()
 
 
-def paint_canvas_backdrop(painter: QPainter, rect: QRectF, cfg: dict) -> None:
+def _render_canvas_backdrop_rgb(
+    pw: int,
+    ph: int,
+    is_dark: bool,
+    plot_bg: str,
+    win_bg: str,
+    tint: str,
+    accent: str,
+) -> np.ndarray:
+    c_mid = _hex_rgb_f32(plot_bg, "#131722" if is_dark else "#C5CCD9")
+    c_tl = _hex_rgb_f32(_blend_hex(plot_bg, win_bg, 0.22).name())
+    c_br = _hex_rgb_f32(_blend_hex(plot_bg, tint, 0.05 if is_dark else 0.06).name())
+
+    yy = np.linspace(0.0, 1.0, ph, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, pw, dtype=np.float32)[None, :]
+    u = 0.5 * (xx + yy)
+    w_tl = np.clip(1.0 - u / 0.55, 0.0, 1.0)[:, :, None]
+    w_br = np.clip((u - 0.55) / 0.45, 0.0, 1.0)[:, :, None]
+    rgb = c_mid[None, None, :] * (1.0 - w_tl - w_br) + c_tl[None, None, :] * w_tl + c_br[None, None, :] * w_br
+
+    aspect = pw / max(1.0, float(ph))
+    d1 = ((xx - 0.18) * aspect) ** 2 + (yy - 0.20) ** 2
+    d2 = ((xx - 0.82) * aspect) ** 2 + (yy - 0.80) ** 2
+    b1_rgb = _hex_rgb_f32(_blend_hex(tint, accent, 0.30).name())
+    b2_rgb = _hex_rgb_f32(_blend_hex(accent, tint, 0.45).name())
+    a1 = (0.048 if is_dark else 0.044) * np.exp(-3.4 * d1)[:, :, None]
+    a2 = (0.032 if is_dark else 0.032) * np.exp(-3.8 * d2)[:, :, None]
+    return rgb * (1.0 - a1 - a2) + b1_rgb[None, None, :] * a1 + b2_rgb[None, None, :] * a2
+
+
+def paint_canvas_backdrop(painter: QPainter, rect: QRectF, cfg: dict, fast: bool = False) -> None:
     """Paint band-free dithered ambient gradient (and optional window translucency) on plot canvases."""
     w_i, h_i = int(round(rect.width())), int(round(rect.height()))
     if w_i <= 0 or h_i <= 0:
@@ -803,37 +877,33 @@ def paint_canvas_backdrop(painter: QPainter, rect: QRectF, cfg: dict) -> None:
     dev = painter.device()
     dpr = float(dev.devicePixelRatioF()) if dev is not None and hasattr(dev, "devicePixelRatioF") else 1.0
     key = (w_i, h_i, round(dpr, 2), is_dark, plot_bg, win_bg, tint, accent, alpha_b)
-    cached = _BACKDROP_PIX_CACHE.get(key)
+    cached = _lru_get(_BACKDROP_PIX_CACHE, key)
     if cached is not None:
         _draw_backdrop_pixmap(painter, rect, cached, replace_alpha=alpha_b < 255)
         return
 
     pw, ph = max(1, int(math.ceil(w_i * dpr))), max(1, int(math.ceil(h_i * dpr)))
-    c_mid = _hex_rgb_f32(plot_bg, "#131722" if is_dark else "#C5CCD9")
-    c_tl = _hex_rgb_f32(_blend_hex(plot_bg, win_bg, 0.22).name())
-    c_br = _hex_rgb_f32(_blend_hex(plot_bg, tint, 0.05 if is_dark else 0.06).name())
+    if fast and pw > 96 and ph > 96:
+        # Downsampled lightweight ambient gradient while animating geometry
+        lw, lh = max(24, pw // 4), max(24, ph // 4)
+        lkey = ("fast", lw, lh, is_dark, plot_bg, win_bg, tint, accent, alpha_b)
+        lpix = _lru_get(_BACKDROP_PIX_CACHE, lkey)
+        if lpix is None:
+            rgb_l = _render_canvas_backdrop_rgb(lw, lh, is_dark, plot_bg, win_bg, tint, accent)
+            lpix = _rgb_to_dithered_pixmap(rgb_l, 1.0, alpha_byte=alpha_b)
+            _lru_put(_BACKDROP_PIX_CACHE, lkey, lpix, 24)
+        painter.save()
+        painter.setClipRect(rect, Qt.IntersectClip)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if alpha_b < 255:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.drawPixmap(rect, lpix, QRectF(lpix.rect()))
+        painter.restore()
+        return
 
-    yy = np.linspace(0.0, 1.0, ph, dtype=np.float32)[:, None]
-    xx = np.linspace(0.0, 1.0, pw, dtype=np.float32)[None, :]
-    u = 0.5 * (xx + yy)
-    w_tl = np.clip(1.0 - u / 0.55, 0.0, 1.0)[:, :, None]
-    w_br = np.clip((u - 0.55) / 0.45, 0.0, 1.0)[:, :, None]
-    rgb = c_mid[None, None, :] * (1.0 - w_tl - w_br) + c_tl[None, None, :] * w_tl + c_br[None, None, :] * w_br
-
-    # Smooth exponential radial corner blooms (dithered in float32 -> zero 8-bit banding)
-    aspect = pw / max(1.0, float(ph))
-    d1 = ((xx - 0.18) * aspect) ** 2 + (yy - 0.20) ** 2
-    d2 = ((xx - 0.82) * aspect) ** 2 + (yy - 0.80) ** 2
-    b1_rgb = _hex_rgb_f32(_blend_hex(tint, accent, 0.30).name())
-    b2_rgb = _hex_rgb_f32(_blend_hex(accent, tint, 0.45).name())
-    a1 = (0.048 if is_dark else 0.044) * np.exp(-3.4 * d1)[:, :, None]
-    a2 = (0.032 if is_dark else 0.032) * np.exp(-3.8 * d2)[:, :, None]
-    rgb = rgb * (1.0 - a1 - a2) + b1_rgb[None, None, :] * a1 + b2_rgb[None, None, :] * a2
-
+    rgb = _render_canvas_backdrop_rgb(pw, ph, is_dark, plot_bg, win_bg, tint, accent)
     pix = _rgb_to_dithered_pixmap(rgb, dpr, alpha_byte=alpha_b)
-    if len(_BACKDROP_PIX_CACHE) >= 8:
-        _BACKDROP_PIX_CACHE.clear()
-    _BACKDROP_PIX_CACHE[key] = pix
+    _lru_put(_BACKDROP_PIX_CACHE, key, pix, 24)
     _draw_backdrop_pixmap(painter, rect, pix, replace_alpha=alpha_b < 255)
 
 
@@ -905,9 +975,7 @@ def paint_desktop_backdrop(painter: QPainter, rect: QRectF, cfg: dict) -> QPixma
                 rgb = rgb * (1.0 - d_f) + veil[None, None, :] * d_f
 
     pix = _rgb_to_dithered_pixmap(rgb, dpr, alpha_byte=255)
-    if len(_DESKTOP_PIX_CACHE) >= 6:
-        _DESKTOP_PIX_CACHE.clear()
-    _DESKTOP_PIX_CACHE[key] = pix
+    _lru_put(_DESKTOP_PIX_CACHE, key, pix, 8)
     _draw_backdrop_pixmap(painter, rect, pix)
     return pix
 
@@ -1719,9 +1787,19 @@ class FrostedDrawerFrame(QFrame):
         super().__init__(parent)
         self._canvas = backdrop
         self._get_cfg = get_cfg
+        self._anim_glass_active = False
+        self._anim_glass_pix: QPixmap | None = None
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
+        anim_pix = self._anim_glass_pix
+        if self._anim_glass_active and anim_pix is not None and not anim_pix.isNull():
+            w, h = max(1, self.width()), max(1, self.height())
+            dpr = float(anim_pix.devicePixelRatio()) or 1.0
+            src = QRect(0, 0, min(anim_pix.width(), int(round(w * dpr))), min(anim_pix.height(), int(round(h * dpr))))
+            if src.width() >= 1 and src.height() >= 1:
+                p.drawPixmap(QRect(0, 0, w, h), anim_pix, src)
+                return
         paint_frosted_glass(
             self,
             p,
@@ -1745,12 +1823,14 @@ class RightDrawerController:
         target_width: int = 336,
     ) -> None:
         self.host = host
+        self.backdrop = backdrop
         self.get_cfg = get_cfg
         self.closed_label = closed_label
         self.target_width = target_width
         self.drawer_w = 0
         self.open = False
         self._anim: QVariantAnimation | None = None
+        self._last_toggle_style_sig: tuple | None = None
 
         self.drawer = FrostedDrawerFrame(host, backdrop, get_cfg)
         self.drawer.setObjectName("poseDrawer")
@@ -1768,6 +1848,7 @@ class RightDrawerController:
 
     def sync_theme(self) -> None:
         cfg = self.get_cfg()
+        self._last_toggle_style_sig = None
         self.drawer.setStyleSheet(drawer_surface_style(cfg))
         self.drawer.update()
         self.sync_toggle_style()
@@ -1775,11 +1856,15 @@ class RightDrawerController:
     def sync_toggle_style(self) -> None:
         cfg = self.get_cfg()
         is_dark = cfg.get("theme", "dark") == "dark"
+        docked = self.open and self.drawer.isVisible() and self.drawer_w > 0
+        sig = (is_dark, cfg.get("theme_id", ""), cfg.get("accent", ""), cfg.get("side_bg", ""), docked)
+        if sig == self._last_toggle_style_sig:
+            return
+        self._last_toggle_style_sig = sig
         base_css = frosted_gradient_css(cfg, radius=14, alpha=180)
         fg = cfg.get("fg", "#E2E6F2" if is_dark else "#1C2333")
         accent = cfg.get("accent", "#6EA8FE" if is_dark else "#2B5FD9")
         hover_bg = hex_to_rgba(accent, 0.30 if is_dark else 0.24)
-        docked = self.open and self.drawer.isVisible() and self.drawer_w > 0
         extra_dock = (
             "border-top-right-radius: 0px; border-bottom-right-radius: 0px; border-right: none;"
             if docked
@@ -1823,14 +1908,45 @@ class RightDrawerController:
             self.drawer.raise_()
         self.reposition()
 
+    def _prepare_drawer_anim_snapshot(self, full_w: int) -> None:
+        p_cached = getattr(self.drawer, "_frosted_panel_cache", None)
+        if not self.open and p_cached is not None and isinstance(p_cached[1], QPixmap) and not p_cached[1].isNull():
+            self.drawer._anim_glass_pix = p_cached[1]
+            self.drawer._anim_glass_active = True
+            return
+        h = max(1, self.host.height())
+        dpr = float(self.host.devicePixelRatioF()) if hasattr(self.host, "devicePixelRatioF") else 1.0
+        pix = QPixmap(max(1, int(round(full_w * dpr))), max(1, int(round(h * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        old_geo = self.drawer.geometry()
+        self.drawer.setGeometry(max(0, self.host.width() - full_w), 0, full_w, h)
+        gp = QPainter(pix)
+        paint_frosted_glass(
+            self.drawer,
+            gp,
+            backdrop=self.backdrop,
+            cfg=self.get_cfg(),
+            radius=16.0,
+            round_right=False,
+            use_cache=False,
+        )
+        gp.end()
+        self.drawer.setGeometry(old_geo)
+        self.drawer._anim_glass_pix = pix
+        self.drawer._anim_glass_active = True
+
     def toggle(self) -> None:
         self.open = not self.open
-        tw = self.max_allowed_width() if self.open else 0
+        full_w = self.max_allowed_width()
+        tw = full_w if self.open else 0
         self.toggle_btn.setText("收起 ▸" if self.open else self.closed_label)
         if self.open:
             self.drawer.setVisible(True)
 
         if not self.get_cfg().get("animations", True):
+            self.drawer._anim_glass_active = False
+            self.drawer._anim_glass_pix = None
             self.set_width(tw)
             self.drawer.setVisible(self.open)
             self.reposition()
@@ -1839,6 +1955,7 @@ class RightDrawerController:
 
         if self._anim is not None:
             self._anim.stop()
+        self._prepare_drawer_anim_snapshot(full_w)
         anim = QVariantAnimation(self.host)
         anim.setDuration(190)
         anim.setStartValue(self.drawer_w)
@@ -1847,8 +1964,12 @@ class RightDrawerController:
         anim.valueChanged.connect(lambda val: self.set_width(int(val)))
 
         def on_done() -> None:
+            self.drawer._anim_glass_active = False
+            self.drawer._anim_glass_pix = None
             if not self.open:
                 self.drawer.setVisible(False)
+            else:
+                self.drawer.update()
             self.reposition()
             QTimer.singleShot(0, self.reposition)
 
@@ -1880,6 +2001,11 @@ class BackdropRefreshWatcher(QObject):
     def _tick(self) -> None:
         if not self._w.isVisible():
             self._timer.stop()
+            return
+        if getattr(self._w, "_anim_glass_active", False) or getattr(self._w, "_geom_anim_active", False):
+            return
+        bd = self._backdrop if self._backdrop is not None else self._w.parentWidget()
+        if getattr(bd, "_win_anims", None) or getattr(bd, "_bulk_anim_active", False):
             return
         sig = self._cur_sig()
         if sig != self._last_sig:

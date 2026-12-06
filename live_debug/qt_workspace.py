@@ -328,6 +328,7 @@ class WorkspaceSubWindow(QFrame):
         self._resize_gstart: QPoint | None = None
         self._resize_rstart: QRect | None = None
         self._last_shadow_rect: QRect | None = None
+        self._geom_anim_active = False
 
         self.setObjectName("workspaceSubWin")
         self.setMouseTracking(True)
@@ -543,6 +544,9 @@ class WorkspaceSubWindow(QFrame):
             self._resize_gstart = None
             self._resize_rstart = None
             self.unsetCursor()
+            c = getattr(self.content, "canvas", None)
+            if c is not None:
+                c.update()
             self.stage.windows_changed.emit()
             event.accept()
             return
@@ -574,12 +578,16 @@ class WorkspaceStage(QWidget):
         self._closing_ids: set[str] = set()
         self._bar_anim: QPropertyAnimation | None = None
         self._bar_shown = False
+        self._bulk_anim_active = False
 
     def _anims_enabled(self) -> bool:
         return bool(self._get_cfg().get("animations", True))
 
     def _stop_anim(self, win_id: str) -> None:
         anim = self._win_anims.pop(win_id, None)
+        sub = self.find_window(win_id)
+        if sub is not None:
+            sub._geom_anim_active = False
         if anim is not None:
             anim.stop()
             anim.deleteLater()
@@ -595,10 +603,12 @@ class WorkspaceStage(QWidget):
     ) -> None:
         self._stop_anim(sub.win_id)
         if not self._anims_enabled() or start_rect == end_rect:
+            sub._geom_anim_active = False
             sub.setGeometry(end_rect)
             if callable(on_done):
                 on_done()
             return
+        sub._geom_anim_active = True
         sub.setGeometry(start_rect)
         anim = QPropertyAnimation(sub, b"geometry", self)
         anim.setDuration(duration_ms)
@@ -610,9 +620,14 @@ class WorkspaceStage(QWidget):
             cur = self._win_anims.get(sub.win_id)
             if cur is anim:
                 self._win_anims.pop(sub.win_id, None)
+            sub._geom_anim_active = False
             anim.deleteLater()
             if callable(on_done):
                 on_done()
+            canvas = getattr(sub.content, "canvas", None)
+            if canvas is not None:
+                canvas.update()
+            sub.update()
 
         anim.finished.connect(_finish)
         self._win_anims[sub.win_id] = anim

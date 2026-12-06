@@ -82,8 +82,9 @@ from .qt_theme import (
     RightDrawerController,
     ask_open_file,
     choose_color_qt,
-    is_frosted_grab,
+    is_widget_geom_animating,
     mono_font,
+    paint_cached_canvas_frame,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -552,18 +553,16 @@ class PoseCanvasWidget(QWidget):
         w, h = self.width(), self.height()
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
-        f_key = (pw, ph, round(dpr, 2))
-        if is_frosted_grab() and self._frame_pix is not None and self._frame_key == f_key:
-            sp = QPainter(self)
-            sp.drawPixmap(0, 0, self._frame_pix)
+        if paint_cached_canvas_frame(self, pw, ph, dpr):
             return
 
         t0 = time.monotonic()
         cfg = self._pv.get_cfg()
+        anim_fast = is_widget_geom_animating(self, for_backdrop=True)
         prepare_canvas_frame_pix(self, cfg, pw, ph, dpr)
         p = QPainter(self._frame_pix)
         p.setRenderHint(QPainter.Antialiasing, True)
-        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg)
+        paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(w), float(h)), cfg, fast=anim_fast)
         if w < 60 or h < 60:
             p.end()
             sp = QPainter(self)

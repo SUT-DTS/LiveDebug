@@ -1,6 +1,6 @@
 # 交接文档 — live-debug（J-Link 实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `4bff7c5` 及本轮 `#11`–`#13`/弹窗动效提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `c37d651` 及本轮内联编辑与动效帧率优化提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **仓库目录**：`/home/oxide/live_debug_app`
 - **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
-- **当前代码基线**：`main` 分支基准提交 `4bff7c5`（紧随完成 `#11`–`#13` 与 `DialogOpenAnimator` 提交并更新本交接文档后推送至 `origin/main`）
+- **当前代码基线**：`main` 分支基准提交 `c37d651`（其后提交完成 HUD 内联改值不重叠与动效帧率全链路优化并更新本交接文档推送至 `origin/main`）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -72,16 +72,18 @@
    - 新增 [updater.py](live_debug/updater.py) 与 `UpdateDialog`，启动静默检查 `SUT-DTS/LiveDebug` 更新，最新版不弹窗、发现新版支持一键升级/跳过，并兼容旧个人/旧组织地址迁移及 GitHub API 限流降级；
    - Windows 适配注册表/多盘符/PATH/STM32CubeIDE J-Link DLL 搜索、64/32 位位数误配提示、`%APPDATA%` 配置路径、高分屏/`OpenGL` 安全回退与不截断 `show_message_box`；
    - 提供零依赖 PowerShell WinForms 安装器 [installer/Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)、[Install-LiveDebug.bat](Install-LiveDebug.bat)、跨平台 [install_wizard.py](install_wizard.py) 与 Inno Setup 脚本 [packaging/windows_installer.iss](packaging/windows_installer.iss)。
-5. **全新启动隔离、交互修复、毛玻璃实时透视同步与统一平滑动效**（`4bff7c5` 及本轮）：
+5. **全新启动隔离、交互修复、毛玻璃实时透视同步与全链路流畅动效**（`4bff7c5`、`c37d651` 及本轮）：
    - 启动/退出不继承上次遗留窗口与旧变量，切换 ELF 自动清理旧观测并在同工程保留变量；
    - 窗口编号 `1..N` 复用已关闭最小空闲序号；设置修改统一点击「应用/确定」才写入持久化并刷新；
-   - `BackdropRefreshWatcher` + `backdrop_sig()` 在移动波浪下动态同步设置窗/HUD/弹窗毛玻璃模糊背景，`DialogOpenAnimator` 为全部弹窗增加 `OutCubic` 渐显动效。
+   - `BackdropRefreshWatcher` + `backdrop_sig()` 在移动波浪下动态同步毛玻璃背景，`DialogOpenAnimator` 为全部弹窗增加 `OutCubic` 渐显动效；
+   - 修复 HUD 内联改值框左移覆盖变量名/窗口标签及底字透出（[qt_hud.py](live_debug/qt_hud.py) `_inline_edit_rect` + `retainSizeWhenHidden`）；
+   - 优化动画期间每帧缓存/FBO/NumPy 渐变重建（[qt_theme.py](live_debug/qt_theme.py) LRU 缓存淘汰、`paint_cached_canvas_frame`、抽屉单次毛玻璃切片复用、单驱动 `QVariantAnimation` 与轻量过渡底图），显著降低掉帧。
 
 ---
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **25,688 行 Python 代码**（核心包 21,246 行 + 测试 4,442 行）。
+目前 `live_debug/` 与 `tests/` 合计 **26,043 行 Python 代码**（核心包 21,466 行 + 测试 4,577 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
@@ -91,14 +93,14 @@
 | [backend.py](live_debug/backend.py) | 1430 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`）与 Windows/Linux `JLinkBackend`（HSS + SWD + Halt/Resume） |
 | [elfsyms.py](live_debug/elfsyms.py) | 461 | `Symbol`、`TypeNode`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`infer_dtype` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 2769 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、启动自动更新检查与多窗口布局 |
-| [qt_workspace.py](live_debug/qt_workspace.py) | 1104 | `WorkspaceStage`（动态毛玻璃签名 `backdrop_sig`、边缘贴靠、动画调度）与 `WorkspaceSubWindow` |
-| [qt_wave.py](live_debug/qt_wave.py) | 2613 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺与拟合/频谱叠加 |
-| [qt_plots.py](live_debug/qt_plots.py) | 1387 | `XYPlotView`、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
-| [qt_pose.py](live_debug/qt_pose.py) | 2031 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪与平滑透视缓存 |
-| [qt_hud.py](live_debug/qt_hud.py) | 1071 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、行内写入、右键显示格式/枚举快选、3D 绑定、动态毛玻璃同步） |
+| [qt_app.py](live_debug/qt_app.py) | 2775 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、单驱动日志抽屉动效、自动更新与多窗口布局 |
+| [qt_workspace.py](live_debug/qt_workspace.py) | 1119 | `WorkspaceStage`（动态毛玻璃签名 `backdrop_sig`、边缘贴靠、`_geom_anim_active`/`_bulk_anim_active` 快照过渡动画调度）与 `WorkspaceSubWindow` |
+| [qt_wave.py](live_debug/qt_wave.py) | 2613 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
+| [qt_plots.py](live_debug/qt_plots.py) | 1384 | `XYPlotView`、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
+| [qt_pose.py](live_debug/qt_pose.py) | 2030 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪与平滑透视缓存 |
+| [qt_hud.py](live_debug/qt_hud.py) | 1148 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`retainSizeWhenHidden` 防遮挡行内写入、右键显示格式/枚举快选、3D 绑定、单驱动折叠动画与毛玻璃缓存复用） |
 | [qt_dialogs.py](live_debug/qt_dialogs.py) | 2611 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`（支持多进制/Enum/Q-format 渲染）、`SettingsDialog`（应用/取消隔离事务）、`CurveFitDialog`、`IntervalSpectrumDialog`、`UpdateDialog` |
-| [qt_theme.py](live_debug/qt_theme.py) | 1983 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、`DialogOpenAnimator`（统一弹窗平滑渐显）、`paint_frosted_glass` / `paint_desktop_backdrop` |
+| [qt_theme.py](live_debug/qt_theme.py) | 2109 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`（预缓存抽屉玻璃切片 + 样式防抖）、`BackdropRefreshWatcher`、`DialogOpenAnimator`、LRU 底图缓存与 `paint_cached_canvas_frame` |
 | [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
 | [app.py](live_debug/app.py) | 76 | `LiveDebugApp` 兼容导出与 `main()` 入口封装 |
 | [filedialog_theme.py](live_debug/filedialog_theme.py) | 289 | 历史 Tk 风格化文件对话框（保留兼容；Qt 端统一使用 `ask_open_file` / `ask_save_file`） |
@@ -117,7 +119,7 @@
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
 | [test_symbols_formats_and_anims.py](tests/test_symbols_formats_and_anims.py) | 362 | GCC DWARF-4/2 真实 ELF 指针环/位域/枚举解析、动态指针追踪与防野指针、RMW 位域写入、多进制/Q15 曲线缩放及 `DialogOpenAnimator` |
 | [test_updater_and_windows.py](tests/test_updater_and_windows.py) | 444 | 更新检测、Git/ZIP 升级路径安全、Windows 注册表/盘符 J-Link 查找、`APPDATA`/字体适配与安装向导 |
-| [test_ux_fixes.py](tests/test_ux_fixes.py) | 217 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离与动态波形下毛玻璃实时同步 |
+| [test_ux_fixes.py](tests/test_ux_fixes.py) | 352 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离、毛玻璃实时同步、内联改值不重叠及抽屉/胶囊/子窗动效快速通道 |
 | [test_qt_app.py](tests/test_qt_app.py) | 2439 | 主窗口全流程 UI 测试：多子图/归一化、桌面工作区、XY/FFT 视图、A/B 标尺、8 模型拟合、区间频谱、自定义桌面背景与停核暂停 |
 
 ### 3.3 近期核心 Commit 脉络（从 PySide6 落地至当前）
@@ -131,7 +133,7 @@
 7. `89dac4f` / `dff3474` / `3510dcc`：A/B 区间 8 模型拟合、区间 FFT 频谱、多子图下拉防抖与拟合叠加过滤
 8. `0e5b941` / `9c8c4a3`：主背景无条纹抖动与缩放接缝修复、桌面背景页、`#15` Halt/Resume 内核暂停
 9. `6129138` / `3899003` / `c30b9e9`：自动检查更新、Windows 10/11 适配、图形安装器与 Inno Setup 脚本
-10. `4bff7c5` & 本轮提交：全新启动与切换 ELF 隔离、窗口序号复用、设置点击「应用」生效、毛玻璃动态透视同步、弹窗平滑动效，以及 **`#11` 多级指针追踪、`#12` 位域/枚举解码与安全写回、`#13` 多进制/ASCII/Q-format 格式系统**
+10. `4bff7c5` / `c37d651` & 本轮提交：全新启动与切换 ELF 隔离、窗口序号复用、设置点击「应用」生效、毛玻璃动态透视同步、弹窗平滑动效、`#11`–`#13` 符号/格式增强，以及 **HUD 内联改值不遮挡与动效帧率全链路优化**
 
 ---
 
@@ -186,8 +188,10 @@
 2. **Q-format 波形无损重缩放与位域安全写回**：
    - `WatchItem._v_buf` 始终保留原始解码整数，`WatchItem.set_display_format()` 按幂比重算 `_y_buf`/`_arch`/`_pend`/`_mip_*`，因此在 `Dec`/`Hex`/`Bin`/`Q15`/`Q24`/`Q31` 之间反复切换零浮点累计漂移；
    - `apply_bitfield_write()` 严格执行读-改-写，保证写入某位域时不破坏同字内其它控制位或相邻标志（且修复了 `MockBackend.write` 按包含段偏移写入结构体内部成员的问题）。
-3. **动效与测试环境注意**：
+3. **动效流畅度与内联编辑坑位注意**：
    - `DialogOpenAnimator` 需跳过 Qt `offscreen` 平台的 `setWindowOpacity` 调用（避免无头插件告警刷屏），并在 `eventFilter` 与 `_stop_and_restore` 通过 `getattr(self, "_w", None)` 防护 C++/Python 析构竞态。
+   - **动画不得重算全尺寸 NumPy 底图或每帧重建子画布 FBO**：`paint_cached_canvas_frame` 与 `_geom_anim_active`/`_bulk_anim_active` 让子窗口几何动画和日志抽屉滑动期间仅拉伸现有 `_frame_pix`，动画结束 `on_done` 再触发 `update()` 落回全分辨率；`RightDrawerController` 和 `HudWatchOverlay.toggle_collapse` 在折叠/展开期间复用预模糊玻璃贴图并抑制 QSS 样式表每帧重解析。
+   - **行内编辑与 `QHBoxLayout` 占位**：`WatchRowWidget.val_lbl` 已启用 `setRetainSizeWhenHidden(True)`，否则隐藏 `val_lbl` 会使前置的 `波1` 标签右移撞进编辑框；输入框需配置主题不透明 `entry_bg` 底色并从变量名/标签右侧起始、悬停图标左侧结束。
    - **配置持久化注意点**：老窗口进程退出时会在 `closeEvent` 写回内存中的 `cfg`，修改源码或外部重置 `config.json`（如 `"animations": true`）前需确保旧 GUI 实例已关闭。
 
 ---
@@ -199,7 +203,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **76 项** 自动化测试通过（0 失败，0 跳过）。
+- 最近一次实测已确认全部 **78 项** 自动化测试通过（0 失败，0 跳过）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）以及真机多级指针/位域在线写回表现。
