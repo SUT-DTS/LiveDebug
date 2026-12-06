@@ -2624,6 +2624,9 @@ class WaveView(QWidget):
 
     def apply_theme(self) -> None:
         self.canvas.setAttribute(Qt.WA_OpaquePaintEvent, int(self._get_cfg().get("bg_win_opacity", 100)) >= 100)
+        self.canvas._frame_pix = None
+        self.canvas._frame_key = (0, 0, 1.0)
+        self.canvas._paint_gen += 1
         self._drawer_ctl.sync_theme()
         self._apply_cursor_bar_theme()
         if getattr(self, "_fit_dlg", None) is not None:

@@ -34,10 +34,12 @@ from .qt_theme import (
     BackdropRefreshWatcher,
     add_themed_submenu,
     choose_color_qt,
+    clear_frosted_cache,
     hex_to_rgba,
     hud_surface_style,
     make_themed_menu,
     paint_frosted_glass,
+    repolish_widget_tree,
     style_menu,
 )
 
@@ -826,10 +828,17 @@ class HudWatchOverlay(QFrame):
         super().mouseDoubleClickEvent(event)
 
     def apply_theme(self) -> None:
-        self.setStyleSheet(hud_surface_style(self._get_cfg()))
+        cfg = self._get_cfg()
+        clear_frosted_cache(self)
+        fg = cfg.get("fg", "#E6EAF4" if cfg.get("theme", "dark") == "dark" else "#181C26")
+        muted = cfg.get("muted", "#A4AEC4")
+        self.title_lbl.setStyleSheet(f"font-weight: 700; color: {fg};")
+        self.drag_grip.setStyleSheet(f"font-size: 9pt; letter-spacing: -1px; color: {muted};")
+        self.setStyleSheet(hud_surface_style(cfg))
         for row in list(self._root_rows.values()) + list(self._all_child_by_name.values()):
             row._apply_row_style()
             row._refresh_bar()
+        repolish_widget_tree(self)
         self.update()
 
     def _target_geometry(self) -> tuple[int, int]:

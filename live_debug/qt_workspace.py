@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -15,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .qt_theme import hex_to_rgba, paint_desktop_backdrop, paint_frosted_glass
+from .qt_theme import clear_frosted_cache, hex_to_rgba, paint_desktop_backdrop, paint_frosted_glass
 
 
 SNAP_ZONES = ("full", "left", "right", "top", "bottom", "tl", "tr", "bl", "br")
@@ -56,16 +67,35 @@ class _SnapPreviewOverlay(QWidget):
         self._get_cfg = get_cfg
         self._preview_rect: QRect | None = None
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, False)
+        self.setAutoFillBackground(False)
         self.setVisible(False)
 
-    def set_preview(self, rect: QRect | None) -> None:
-        self._preview_rect = QRect(rect) if rect is not None else None
-        if self._preview_rect is not None and not self._preview_rect.isEmpty():
-            self.setGeometry(self.parentWidget().rect())
-            self.setVisible(True)
+    def set_preview(self, rect: QRect | None) -> bool:
+        """Update snap preview geometry cleanly; return True when visibility/rect changed."""
+        target = QRect(rect) if (rect is not None and not rect.isEmpty()) else None
+        want_vis = target is not None
+        if target == self._preview_rect and self.isVisible() == want_vis:
+            return False
+        old_geo = QRect(self.geometry()) if self.isVisible() else None
+        self._preview_rect = target
+        parent = self.parentWidget()
+        if target is not None:
+            if self.geometry() != target:
+                self.setGeometry(target)
+            if not self.isVisible():
+                self.setVisible(True)
             self.update()
+            if parent is not None:
+                if old_geo is not None and not old_geo.isEmpty():
+                    parent.update(old_geo.adjusted(-4, -4, 4, 4))
+                parent.update(target.adjusted(-4, -4, 4, 4))
         else:
-            self.setVisible(False)
+            if self.isVisible():
+                self.setVisible(False)
+            if parent is not None and old_geo is not None and not old_geo.isEmpty():
+                parent.update(old_geo.adjusted(-4, -4, 4, 4))
+        return True
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         if self._preview_rect is None or self._preview_rect.isEmpty():
@@ -78,7 +108,7 @@ class _SnapPreviewOverlay(QWidget):
         edge.setAlpha(210)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self._preview_rect.adjusted(3, 3, -3, -3))
+        r = QRectF(self.rect()).adjusted(3.0, 3.0, -3.0, -3.0)
         p.setBrush(fill)
         p.setPen(QPen(edge, 2.0))
         p.drawRoundedRect(r, 12.0, 12.0)
@@ -94,11 +124,20 @@ class _TopSnapBar(QFrame):
         super().__init__(parent)
         self._get_cfg = get_cfg
         self._hover_zone: str | None = None
+        self._reveal: float = 1.0
         self._slot_rects: list[tuple[str, QRectF]] = []
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, False)
+        self.setAutoFillBackground(False)
         self.setVisible(False)
         self.resize(self.BAR_W, self.BAR_H)
         self._build_slots()
+
+    def set_reveal(self, val: float) -> None:
+        v = max(0.0, min(1.0, float(val)))
+        if abs(v - self._reveal) > 1e-3:
+            self._reveal = v
+            self.update()
 
     def _build_slots(self) -> None:
         # 4 layout groups horizontally inside BAR_W x BAR_H
@@ -148,9 +187,13 @@ class _TopSnapBar(QFrame):
             self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._reveal <= 0.01:
+            return
         cfg = self._get_cfg()
         is_dark = cfg.get("theme", "dark") == "dark"
         p = QPainter(self)
+        if self._reveal < 0.999:
+            p.setOpacity(self._reveal)
         paint_frosted_glass(self, p, None, cfg, radius=14.0, popup=True)
         accent = QColor(cfg.get("accent", "#8AB4F8" if is_dark else "#2B5BB5"))
         muted = QColor(cfg.get("btn_bg", "#2C3449" if is_dark else "#CFD6E6"))
@@ -570,13 +613,14 @@ class WorkspaceStage(QWidget):
         self._active_id: str | None = None
         self.hud = None
         self._desktop_pix: QPixmap | None = None
+        self._desktop_pix_gen: int = 0
 
         self._snap_preview = _SnapPreviewOverlay(self, get_cfg)
         self._top_snap_bar = _TopSnapBar(self, get_cfg)
         self._active_snap_target: str | None = None
         self._win_anims: dict[str, QPropertyAnimation] = {}
         self._closing_ids: set[str] = set()
-        self._bar_anim: QPropertyAnimation | None = None
+        self._bar_anim: QVariantAnimation | None = None
         self._bar_shown = False
         self._bulk_anim_active = False
 
@@ -704,6 +748,12 @@ class WorkspaceStage(QWidget):
     def backdrop_sig(self, _t_bucket: int = 0) -> tuple:
         cfg = self._get_cfg()
         bg_sig = (
+            str(cfg.get("theme", "dark")),
+            str(cfg.get("theme_id", "")),
+            str(cfg.get("win_bg", "")),
+            str(cfg.get("head_bg", "")),
+            str(cfg.get("accent", "")),
+            self._desktop_pix_gen,
             str(cfg.get("bg_image_path", "") or ""),
             str(cfg.get("bg_fit", "cover") or "cover"),
             int(cfg.get("bg_blur", 0)),
@@ -956,60 +1006,71 @@ class WorkspaceStage(QWidget):
             return "full"
         return None
 
-    def _set_top_snap_bar_visible(self, visible: bool) -> None:
+    def _set_top_snap_bar_visible(self, visible: bool) -> bool:
         bar_w = self._top_snap_bar.BAR_W
-        bar_h = self._top_snap_bar.BAR_H
         bx = max(8, (self.width() - bar_w) // 2)
         if visible == self._bar_shown:
-            if visible and (self._bar_anim is None or self._bar_anim.state() != QPropertyAnimation.Running):
+            if visible and self._top_snap_bar.pos() != QPoint(bx, 8):
+                old_r = QRect(self._top_snap_bar.geometry())
                 self._top_snap_bar.move(bx, 8)
-            return
+                self.update(old_r.adjusted(-6, -6, 6, 6))
+            return False
         self._bar_shown = visible
         if self._bar_anim is not None:
             self._bar_anim.stop()
             self._bar_anim.deleteLater()
             self._bar_anim = None
         if visible:
+            self._top_snap_bar.move(bx, 8)
             self._top_snap_bar.setVisible(True)
             self._top_snap_bar.raise_()
             if self._anims_enabled():
-                anim = QPropertyAnimation(self._top_snap_bar, b"pos", self)
-                anim.setDuration(130)
-                anim.setStartValue(QPoint(bx, -bar_h))
-                anim.setEndValue(QPoint(bx, 8))
+                self._top_snap_bar.set_reveal(0.05)
+                anim = QVariantAnimation(self)
+                anim.setDuration(110)
+                anim.setStartValue(0.05)
+                anim.setEndValue(1.0)
                 anim.setEasingCurve(QEasingCurve.OutCubic)
+                anim.valueChanged.connect(lambda v: self._top_snap_bar.set_reveal(float(v)))
                 anim.finished.connect(lambda a=anim: self._cleanup_bar_anim(a, False))
                 self._bar_anim = anim
                 anim.start()
             else:
-                self._top_snap_bar.move(bx, 8)
+                self._top_snap_bar.set_reveal(1.0)
         else:
+            bar_r = QRect(self._top_snap_bar.geometry()).adjusted(-6, -6, 6, 6)
             if self._anims_enabled() and self._top_snap_bar.isVisible():
-                anim = QPropertyAnimation(self._top_snap_bar, b"pos", self)
-                anim.setDuration(110)
-                anim.setStartValue(self._top_snap_bar.pos())
-                anim.setEndValue(QPoint(bx, -bar_h))
+                anim = QVariantAnimation(self)
+                anim.setDuration(90)
+                anim.setStartValue(float(self._top_snap_bar._reveal))
+                anim.setEndValue(0.0)
                 anim.setEasingCurve(QEasingCurve.InCubic)
+                anim.valueChanged.connect(lambda v: self._top_snap_bar.set_reveal(float(v)))
                 anim.finished.connect(lambda a=anim: self._cleanup_bar_anim(a, True))
                 self._bar_anim = anim
                 anim.start()
             else:
+                self._top_snap_bar.set_reveal(1.0)
                 self._top_snap_bar.setVisible(False)
+                self.update(bar_r)
+        return True
 
-    def _cleanup_bar_anim(self, anim: QPropertyAnimation, hide_bar: bool) -> None:
+    def _cleanup_bar_anim(self, anim: QVariantAnimation, hide_bar: bool) -> None:
         if self._bar_anim is anim:
             self._bar_anim = None
         anim.deleteLater()
+        bar_r = QRect(self._top_snap_bar.geometry()).adjusted(-6, -6, 6, 6)
         if hide_bar and not self._bar_shown:
             self._top_snap_bar.setVisible(False)
+            self._top_snap_bar.set_reveal(1.0)
+            self.update(bar_r)
 
-    def _on_window_drag_move(self, _sub: WorkspaceSubWindow, stage_pt: QPoint) -> None:
+    def _on_window_drag_move(self, sub: WorkspaceSubWindow, stage_pt: QPoint) -> None:
         show_bar = stage_pt.y() <= 84 and (
             self._bar_shown or stage_pt.y() <= 24
         )
-        self._set_top_snap_bar_visible(show_bar)
+        bar_changed = self._set_top_snap_bar_visible(show_bar)
         if show_bar:
-            self._top_snap_bar.raise_()
             bar_zone = self._top_snap_bar.zone_at(stage_pt)
             self._top_snap_bar.set_hover_zone(bar_zone)
             zone = bar_zone or self._detect_edge_zone(stage_pt)
@@ -1017,16 +1078,18 @@ class WorkspaceStage(QWidget):
             self._top_snap_bar.set_hover_zone(None)
             zone = self._detect_edge_zone(stage_pt)
 
+        prev_zone = self._active_snap_target
         self._active_snap_target = zone
-        if zone is not None:
-            self._snap_preview.set_preview(snap_zone_rect(zone, self.rect()))
-            self._snap_preview.raise_()
+        rect = snap_zone_rect(zone, self.rect()) if zone is not None else None
+        preview_changed = self._snap_preview.set_preview(rect)
+        if preview_changed or bar_changed or zone != prev_zone:
+            if zone is not None:
+                self._snap_preview.raise_()
+                self._snap_preview.stackUnder(sub)
             if self._top_snap_bar.isVisible():
                 self._top_snap_bar.raise_()
-        else:
-            self._snap_preview.set_preview(None)
-        if self.hud is not None:
-            self.hud.raise_()
+            if self.hud is not None:
+                self.hud.raise_()
 
     def _on_window_drag_end(self, sub: WorkspaceSubWindow, stage_pt: QPoint) -> None:
         zone = self._active_snap_target
@@ -1083,6 +1146,9 @@ class WorkspaceStage(QWidget):
             self.hud.raise_()
 
     def apply_theme(self) -> None:
+        self._desktop_pix = None
+        self._desktop_pix_gen += 1
+        clear_frosted_cache(self._top_snap_bar)
         for w in self.windows:
             w.apply_theme()
             apply_fn = getattr(w.content, "apply_theme", None)
@@ -1090,6 +1156,9 @@ class WorkspaceStage(QWidget):
                 apply_fn()
             else:
                 w.content.update()
+        self._top_snap_bar.update()
+        if self._snap_preview.isVisible():
+            self._snap_preview.update()
         self._restack_overlays()
         self.update()
 

@@ -66,6 +66,7 @@ from .qt_theme import (
     BackdropRefreshWatcher,
     DialogOpenAnimator,
     ask_open_file,
+    clear_frosted_cache,
     hex_to_rgba,
     invalidate_backdrop_caches,
     make_themed_menu,
@@ -73,6 +74,7 @@ from .qt_theme import (
     paint_canvas_backdrop,
     paint_desktop_backdrop,
     paint_frosted_glass,
+    repolish_widget_tree,
     show_message_box,
 )
 from .updater import UpdateApplyResult, UpdateInfo, apply_update
@@ -1168,6 +1170,7 @@ class SettingsDialog(QDialog):
         super().mouseReleaseEvent(event)
 
     def sync_theme(self) -> None:
+        clear_frosted_cache(self)
         is_dark = self.cfg.get("theme", "dark") == "dark"
         pane_bg = hex_to_rgba(self.cfg.get("side_bg", "#191E2B" if is_dark else "#D5DBE8"), 72 if is_dark else 96)
         bd = hex_to_rgba(self.cfg.get("border", "#3E4761"), 110)
@@ -1180,8 +1183,12 @@ class SettingsDialog(QDialog):
             self._theme_id = cur_tid
             for tid, card in self._theme_cards.items():
                 card.set_selected(tid == cur_tid)
+                card.update()
         self._refresh_bg_preview()
+        repolish_widget_tree(self)
         self.update()
+        if self.isVisible():
+            QTimer.singleShot(35, self.update)
 
     def select_theme(self, theme_id: str, live: bool = False) -> None:
         """Select a preset theme card; apply immediately only when live=True."""
@@ -1704,6 +1711,7 @@ class CurveFitDialog(QDialog):
         self.param_stack.addWidget(p6)
 
     def sync_theme(self) -> None:
+        clear_frosted_cache(self)
         cfg = self._get_cfg()
         is_dark = cfg.get("theme", "dark") == "dark"
         bg = cfg.get("card_bg", "#1C212E" if is_dark else "#D6DCE9")
@@ -2242,6 +2250,7 @@ class IntervalSpectrumDialog(QDialog):
         self.refresh_context(auto_run=True)
 
     def sync_theme(self) -> None:
+        clear_frosted_cache(self)
         cfg = self._get_cfg()
         is_dark = cfg.get("theme", "dark") == "dark"
         bg = cfg.get("card_bg", "#1C212E" if is_dark else "#D6DCE9")
@@ -2522,6 +2531,7 @@ class UpdateDialog(QDialog):
         self.sync_theme()
 
     def sync_theme(self) -> None:
+        clear_frosted_cache(self)
         is_dark = self.cfg.get("theme", "dark") == "dark"
         in_bg = self.cfg.get("plot_bg", "#101420" if is_dark else "#CBD2DF")
         fg = self.cfg.get("fg", "#E2E6F2" if is_dark else "#181C26")

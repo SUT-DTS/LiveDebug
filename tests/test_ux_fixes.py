@@ -347,6 +347,90 @@ class TestUxFixes(unittest.TestCase):
         finally:
             win.close()
 
+    def test_settings_theme_switch_updates_hud_and_dialog_frosted_surface(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            win.resize(1120, 700)
+            win.show()
+            self.qapp.processEvents()
+
+            win._open_settings()
+            self.qapp.processEvents()
+            dlg = win._settings_dlg
+            self.assertIsNotNone(dlg)
+
+            samples = []
+            for tid in ("ide", "paper", "neon", "indigo"):
+                dlg.select_theme(tid, live=False)
+                dlg._apply()
+                self.qapp.processEvents()
+                d_col = dlg.grab().toImage().pixelColor(18, 18)
+                h_col = win.hud.grab().toImage().pixelColor(18, 18)
+                t_col = win.hud.title_lbl.palette().windowText().color().name()
+                samples.append((tid, d_col.lightness(), h_col.lightness(), t_col))
+
+            # Dark vs light presets must visibly invert both SettingsDialog and HUD capsule frosted lightness & title color
+            by_id = {tid: (dl, hl, tc) for tid, dl, hl, tc in samples}
+            self.assertLess(by_id["ide"][0], by_id["paper"][0] - 40)
+            self.assertLess(by_id["ide"][1], by_id["paper"][1] - 40)
+            self.assertLess(by_id["neon"][0], by_id["indigo"][0] - 40)
+            self.assertLess(by_id["neon"][1], by_id["indigo"][1] - 40)
+            self.assertNotEqual(by_id["neon"][2], by_id["indigo"][2])
+            dlg.close()
+        finally:
+            win.close()
+
+    def test_top_snap_bar_and_preview_leave_zero_trails(self) -> None:
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtGui import QImage
+        from live_debug.qt_workspace import snap_zone_rect
+
+        def _img_rgba(img: QImage):
+            import numpy as np
+            rgba = img.convertToFormat(QImage.Format_RGBA8888)
+            raw = np.frombuffer(rgba.constBits(), dtype=np.uint8, count=rgba.height() * rgba.bytesPerLine())
+            return raw.reshape(rgba.height(), rgba.bytesPerLine())[:, : rgba.width() * 4].reshape(
+                rgba.height(), rgba.width(), 4
+            ).copy()
+
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            win.resize(1100, 700)
+            win.show()
+            self.qapp.processEvents()
+            sw = win.stage.windows[0]
+            win.stage.restore_window(sw.win_id, QRect(180, 140, 420, 280))
+            self.qapp.processEvents()
+
+            bx = max(8, (win.stage.width() - win.stage._top_snap_bar.BAR_W) // 2)
+            for pt in (QPoint(bx + 35, 16), QPoint(bx + 335, 20)):
+                win.stage._on_window_drag_move(sw, pt)
+                self.qapp.processEvents()
+                self.assertTrue(win.stage._top_snap_bar.isVisible())
+                self.assertGreaterEqual(win.stage._top_snap_bar.y(), 0)
+                self.assertTrue(win.stage._snap_preview.isVisible())
+
+            # Preview for non-full zone must stay scoped to that zone, never covering entire stage
+            self.assertEqual(win.stage._snap_preview.geometry(), snap_zone_rect("tr", win.stage.rect()))
+
+            win.stage._on_window_drag_move(sw, QPoint(400, 260))
+            self.qapp.processEvents()
+            self.assertFalse(win.stage._top_snap_bar.isVisible())
+            self.assertFalse(win.stage._snap_preview.isVisible())
+
+            bs = win.backingStore()
+            self.assertIsNotNone(bs)
+            a_after = _img_rgba(bs.paintDevice())
+            win.stage.update()
+            self.qapp.processEvents()
+            a_clean = _img_rgba(bs.paintDevice())
+            import numpy as np
+            self.assertEqual(int((np.abs(a_after.astype(int) - a_clean.astype(int)).max(axis=2) > 2).sum()), 0)
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -169,6 +169,28 @@ def invalidate_backdrop_caches() -> None:
     _FROST_THROTTLE.clear()
 
 
+def clear_frosted_cache(widget: QWidget | None) -> None:
+    """Clear widget-local cached frosted pixmaps and collapse snapshots on theme changes."""
+    if widget is None:
+        return
+    for attr in ("_frosted_panel_cache", "_frosted_cache_data", "_collapse_glass_pix"):
+        if hasattr(widget, attr):
+            setattr(widget, attr, None)
+
+
+def repolish_widget_tree(root: QWidget | None) -> None:
+    """Re-polish ``root`` and descendants so application stylesheet changes take effect everywhere."""
+    if root is None:
+        return
+    widgets = [root, *root.findChildren(QWidget)]
+    for w in widgets:
+        st = w.style()
+        if st is not None:
+            st.unpolish(w)
+            st.polish(w)
+        QWidget.update(w)
+
+
 def is_frosted_grab() -> bool:
     """Return True while paint_frosted_glass is capturing a backdrop snapshot."""
     return _FROSTED_GRAB_DEPTH > 0
@@ -230,7 +252,10 @@ def _backdrop_state_sig(backdrop: QWidget | None) -> tuple:
             drw = getattr(cur, "drawer", None)
             dx = (drw.x(), drw.width()) if (drw is not None and drw.isVisible()) else (-1, 0)
             return (id(cur), dx, _throttled_anim_bucket(id(backdrop), (id(cur), cgen)))
-    return (0,)
+    stage = getattr(backdrop, "stage", None)
+    if isinstance(stage, QWidget) and stage is not backdrop:
+        return (_FROST_EPOCH, _backdrop_state_sig(stage))
+    return (_FROST_EPOCH,)
 
 
 def _fast_copy_canvas_backdrop(backdrop: QWidget, src: QRect, cfg: dict | None = None) -> QPixmap | None:
@@ -539,13 +564,22 @@ def paint_frosted_glass(
     side_src = cfg.get("side_bg") or ("#191E2B" if is_dark else "#D6DCE9")
     tint_src = cfg.get("primary_container") or cfg.get("accent") or ("#264170" if is_dark else "#BACDF7")
     base_src = side_src
+    theme_sig = (
+        _FROST_EPOCH,
+        is_dark,
+        str(cfg.get("theme_id", "")),
+        str(cfg.get("win_bg", "")),
+        str(cfg.get("accent", "")),
+        side_src,
+        tint_src,
+    )
 
     # Fast path: when there is no live backdrop capture (e.g. floating HUD over stage), cache static frosted glass pixmap
     if not can_grab:
         w_i, h_i = max(1, int(round(w))), max(1, int(round(h)))
         dev = painter.device()
         dpr = float(dev.devicePixelRatioF()) if dev is not None and hasattr(dev, "devicePixelRatioF") else 1.0
-        g_key = (w_i, h_i, round(dpr, 2), is_dark, side_src, tint_src, base_src, round(radius, 1), bool(round_right), bool(popup))
+        g_key = (w_i, h_i, round(dpr, 2), theme_sig, round(radius, 1), bool(round_right), bool(popup))
         g_cached = _lru_get(_STATIC_GLASS_PIX_CACHE, g_key)
         if g_cached is not None:
             painter.drawPixmap(QPoint(0, 0), g_cached)
@@ -580,7 +614,7 @@ def paint_frosted_glass(
                 cached = getattr(widget, "_frosted_cache_data", None) if use_cache else None
                 cache_key = (
                     id(backdrop), tl.x(), tl.y(), src.x(), src.y(),
-                    src.width(), src.height(), is_dark, cfg.get("theme_id", ""), b_sig,
+                    src.width(), src.height(), theme_sig, b_sig,
                 )
                 if cached is not None and cached[0] == cache_key:
                     blurred = cached[1]
@@ -667,7 +701,7 @@ def paint_frosted_glass(
         b_sig_chk = _backdrop_state_sig(backdrop)
         panel_key = (
             w_i, h_i, round(dpr, 2), id(backdrop), tl_chk.x(), tl_chk.y(),
-            is_dark, side_src, tint_src, base_src, round(radius, 1), bool(round_right), bool(popup), b_sig_chk,
+            theme_sig, round(radius, 1), bool(round_right), bool(popup), b_sig_chk,
         )
         p_cached = getattr(widget, "_frosted_panel_cache", None)
         if p_cached is not None and p_cached[0] == panel_key:
@@ -980,8 +1014,8 @@ def paint_desktop_backdrop(painter: QPainter, rect: QRectF, cfg: dict) -> QPixma
     return pix
 
 
-def make_pause_icon(color_hex: str) -> QIcon:
-    """Create a crisp theme-colored two-vertical-bars pause vector icon."""
+def _build_vector_icon(color_hex: str, draw_fn: Callable[[QPainter, QColor], None]) -> QIcon:
+    """Create a 24x24 anti-aliased theme-colored QIcon with normal and disabled alpha states."""
     c = QColor(color_hex)
     if not c.isValid():
         c = QColor("#E2E6F2")
@@ -995,11 +1029,54 @@ def make_pause_icon(color_hex: str) -> QIcon:
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(Qt.NoPen)
         p.setBrush(col)
-        p.drawRoundedRect(QRectF(5.5, 4.5, 4.2, 15.0), 1.6, 1.6)
-        p.drawRoundedRect(QRectF(14.3, 4.5, 4.2, 15.0), 1.6, 1.6)
+        draw_fn(p, col)
         p.end()
         icon.addPixmap(pix, mode, QIcon.Off)
     return icon
+
+
+def make_pause_icon(color_hex: str) -> QIcon:
+    """Create a crisp theme-colored two-vertical-bars pause vector icon."""
+    def _draw(p: QPainter, _col: QColor) -> None:
+        p.drawRoundedRect(QRectF(5.5, 4.5, 4.2, 15.0), 1.6, 1.6)
+        p.drawRoundedRect(QRectF(14.3, 4.5, 4.2, 15.0), 1.6, 1.6)
+
+    return _build_vector_icon(color_hex, _draw)
+
+
+def make_play_icon(color_hex: str) -> QIcon:
+    """Create a crisp theme-colored right-pointing triangle play vector icon."""
+    def _draw(p: QPainter, _col: QColor) -> None:
+        path = QPainterPath()
+        path.moveTo(6.5, 4.5)
+        path.lineTo(19.0, 12.0)
+        path.lineTo(6.5, 19.5)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    return _build_vector_icon(color_hex, _draw)
+
+
+def make_step_icon(color_hex: str, forward: bool = True) -> QIcon:
+    """Create a crisp theme-colored step-backward or step-forward vector icon."""
+    def _draw(p: QPainter, _col: QColor) -> None:
+        path = QPainterPath()
+        if forward:
+            path.moveTo(5.0, 5.2)
+            path.lineTo(14.6, 12.0)
+            path.lineTo(5.0, 18.8)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawRoundedRect(QRectF(15.6, 5.2, 3.2, 13.6), 1.3, 1.3)
+        else:
+            p.drawRoundedRect(QRectF(5.2, 5.2, 3.2, 13.6), 1.3, 1.3)
+            path.moveTo(19.0, 5.2)
+            path.lineTo(9.4, 12.0)
+            path.lineTo(19.0, 18.8)
+            path.closeSubpath()
+            p.drawPath(path)
+
+    return _build_vector_icon(color_hex, _draw)
 
 
 def _app_theme_cfg() -> dict:
@@ -1849,6 +1926,7 @@ class RightDrawerController:
     def sync_theme(self) -> None:
         cfg = self.get_cfg()
         self._last_toggle_style_sig = None
+        clear_frosted_cache(self.drawer)
         self.drawer.setStyleSheet(drawer_surface_style(cfg))
         self.drawer.update()
         self.sync_toggle_style()

@@ -144,14 +144,36 @@ class TestWavePoseXYTimeMachineIntegration(unittest.TestCase):
                 iy.append_sample(t, [py_v], struct.pack("<f", py_v))
                 iz.append_sample(t, [pz_v], struct.pack("<f", pz_v))
                 iq.append_sample(t, qv, struct.pack("<4f", *qv))
-            # Simulate paused trace capture after recording t = 0.00 .. 2.00s
+            # Simulate active trace capture after recording t = 0.00 .. 2.00s
             win._running = True
-            win._paused = True
+            win._paused = False
+            self.assertFalse(hasattr(win, "tm_btn"))
+            self.assertFalse(hasattr(win, "tm_live_btn"))
+            self.assertFalse(hasattr(win, "tm_close_btn"))
+            self.assertEqual(win.tm_collapse_btn.text(), "收起")
+            for btn in (win.tm_prev_btn, win.tm_play_btn, win.tm_next_btn):
+                self.assertEqual(btn.text(), "")
+                self.assertFalse(btn.icon().isNull())
 
-            # Forward sync: Open Time Machine & seek to t = 0.50s
-            win.tm_btn.click()
+            # Pause automatically reveals Time Machine bar; Resume hides it & keeps LIVE
+            win._toggle_pause()
+            self.qapp.processEvents()
+            self.assertTrue(win._paused)
+            self.assertTrue(win.tm_bar.isVisible())
+            win._seek_replay_time(0.50, ensure_wave_visible=True)
+            win._toggle_pause()
+            self.qapp.processEvents()
+            self.assertFalse(win._paused)
+            self.assertFalse(win._replay_active)
+            self.assertFalse(win.tm_bar.isVisible())
+
+            # Stop automatically reveals Time Machine bar when recorded samples exist
+            win._stop_polling()
             self.qapp.processEvents()
             self.assertTrue(win.tm_bar.isVisible())
+
+            # Forward sync: Seek to t = 0.50s
+            win._paused = True
             win._seek_replay_time(0.50, ensure_wave_visible=True)
             pv.canvas.repaint()
             wv.canvas.repaint()
@@ -212,11 +234,12 @@ class TestWavePoseXYTimeMachineIntegration(unittest.TestCase):
             self.assertGreater(win._replay_t, t_before)
             win._set_replay_playing(False)
 
-            # Exit back to LIVE restores latest live pose & HUD values (t = 2.00 -> pos_x = 2.0)
-            win.tm_live_btn.click()
+            # Collapse button exits replay, collapses bar & restores latest pose/HUD (t = 2.00 -> pos_x = 2.0)
+            win.tm_collapse_btn.click()
             pv.canvas.repaint()
             self.qapp.processEvents()
             self.assertFalse(win._replay_active)
+            self.assertFalse(win.tm_bar.isVisible())
             self.assertAlmostEqual(float(pv.pose_pos[0]), 2.0, places=3)
             self.assertEqual(win.hud._root_rows["pos_x"]._last_raw_val, "2")
         finally:

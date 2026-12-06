@@ -1,6 +1,6 @@
 # 交接文档 — live-debug（J-Link 实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `e959890` 及本轮 `#18` 波形 ↔ 3D 时光机双向同步回放提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `3387587` 及本轮时光机交互重塑、顶边选框零残影与多主题毛玻璃全同步提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **仓库目录**：`/home/oxide/live_debug_app`
 - **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
-- **当前代码基线**：`main` 分支基准提交 `e959890`（紧接 `c37d651` 之后完成了 HUD 内联改值与动效帧率全链路优化；本轮完成 `#18` 波形 ↔ 3D 姿态时间轴双向同步回放并更新文档推送至 `origin/main`）
+- **当前代码基线**：`main` 分支基准提交 `3387587`（完成后已完成时光机无顶栏按钮自适应弹收重塑、顶边分屏选框残影消除、以及 12 套主题切换下 HUD 胶囊/设置窗口毛玻璃全链路同步修复并更新文档推送至 `origin/main`）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -43,7 +43,7 @@
 | **#15** | 底层调试 | 内核控制（Halt / Run / Reset）+ HardFault 诊断 | **部分完成** | **已完成 Halt / Resume**：真机调用 `jlink.halt()`/`jlink.restart()` 与读取 `R15 PC`，Mock 冻结内部仿真时钟并按 `_t0 = now - _last_sample_t` 无断层续采（`0e5b941`）；**未完成**：单发 Reset（Run/Halt）与 HardFault `CFSR/HFSR/MMFAR/BFAR/PC/LR` 栈帧及 ELF 符号诊断 |
 | **#16** | 底层调试 | CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump | **未开始** | 待新增 `.svd` 解析及任意 RAM/Flash 十六进制监视窗口 |
 | **#17** | 工程效率 | ELF 自动监听热重载 + 多工程 Profile + 离线回放 | **未开始** | 待新增 `.elf` 文件变更监听、`.livedebug` 工程配置与 CSV 离线回放 |
-| **#18** | 独家壁垒 | 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」 | **已完成** | [core.py](live_debug/core.py) 精确历史取值与轨迹切片 `values_at`/`watch_time_bounds`/`trail_points_at`；[qt_app.py](live_debug/qt_app.py) 全局 `⏱ 时光机` 控制栏（`0.25×`–`5×` 播放/步进/滑块/回到实时）；[qt_wave.py](live_debug/qt_wave.py) `⏱` 游标与 `Alt+左键`/中键菜单同步拖放；[qt_pose.py](live_debug/qt_pose.py) 历史轨迹点悬停时间戳徽章与点击/`Alt+左键`反向定位波形；[qt_plots.py](live_debug/qt_plots.py) XY 相图回放游标点与 HUD 同步读数 |
+| **#18** | 独家壁垒 | 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」 | **已完成** | [core.py](live_debug/core.py) 精确历史取值与轨迹切片 `values_at`/`watch_time_bounds`/`trail_points_at`；[qt_app.py](live_debug/qt_app.py) 暂停/停止自动弹出全局回放栏、恢复/运行自动收起（顶栏 `make_play_icon`/`make_pause_icon`/`make_step_icon` 矢量胶囊控制与单「收起」键）；[qt_wave.py](live_debug/qt_wave.py) `⏱` 游标与 `Alt+左键`/中键菜单同步拖放；[qt_pose.py](live_debug/qt_pose.py) 历史轨迹点悬停时间戳徽章与点击/`Alt+左键`反向定位波形；[qt_plots.py](live_debug/qt_plots.py) XY 相图回放游标点与 HUD 同步读数 |
 | **#19** | 独家壁垒 | 免 ROS「URDF 多连杆关节树」DWARF 直驱数字孪生 | **未开始** | 扩展 [qt_pose.py](live_debug/qt_pose.py) 多关节运动学链 |
 | **#20** | 独家壁垒 | 3D 目标幽灵对照体 + 物理矢量动态箭头 | **未开始** | 扩展 [qt_pose.py](live_debug/qt_pose.py) 半透明幽灵体与力/推力箭头渲染 |
 | **#21** | 独家壁垒 | 控制回路阶跃自动评测 + 幽灵对比曲线（Tuning Studio） | **未开始** | 结合写入与 [qt_wave.py](live_debug/qt_wave.py) 自动计算上升时间/超调量/稳态误差及历史幽灵对比 |
@@ -83,7 +83,7 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **27,003 行 Python 代码**（核心包 22,199 行 + 测试 4,804 行）。
+目前 `live_debug/` 与 `tests/` 合计 **27,283 行 Python 代码**（核心包 22,372 行 + 测试 4,911 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
@@ -93,14 +93,14 @@
 | [backend.py](live_debug/backend.py) | 1430 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`）与 Windows/Linux `JLinkBackend`（HSS + SWD + Halt/Resume） |
 | [elfsyms.py](live_debug/elfsyms.py) | 461 | `Symbol`、`TypeNode`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`infer_dtype` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 3120 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、`⏱ 时光机` 双向回放控制栏与历史数值路由、单驱动日志抽屉动效、自动更新与多窗口布局 |
-| [qt_workspace.py](live_debug/qt_workspace.py) | 1119 | `WorkspaceStage`（动态毛玻璃签名 `backdrop_sig`、边缘贴靠、`_geom_anim_active`/`_bulk_anim_active` 快照过渡动画调度）与 `WorkspaceSubWindow` |
-| [qt_wave.py](live_debug/qt_wave.py) | 2709 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
-| [qt_plots.py](live_debug/qt_plots.py) | 1412 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
-| [qt_pose.py](live_debug/qt_pose.py) | 2170 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪、时光机历史轨迹切片渲染与鼠标悬停/点击反向定位波形，及平滑透视缓存 |
-| [qt_hud.py](live_debug/qt_hud.py) | 1148 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`retainSizeWhenHidden` 防遮挡行内写入、右键显示格式/枚举快选、3D 绑定、单驱动折叠动画与毛玻璃缓存复用） |
-| [qt_dialogs.py](live_debug/qt_dialogs.py) | 2611 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`（支持多进制/Enum/Q-format 渲染）、`SettingsDialog`（应用/取消隔离事务）、`CurveFitDialog`、`IntervalSpectrumDialog`、`UpdateDialog` |
-| [qt_theme.py](live_debug/qt_theme.py) | 2109 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`（预缓存抽屉玻璃切片 + 样式防抖）、`BackdropRefreshWatcher`、`DialogOpenAnimator`、LRU 底图缓存与 `paint_cached_canvas_frame` |
+| [qt_app.py](live_debug/qt_app.py) | 3115 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由与多窗口布局 |
+| [qt_workspace.py](live_debug/qt_workspace.py) | 1188 | `WorkspaceStage`（含主题签名全同步 `backdrop_sig`、无残影 `_SnapPreviewOverlay`/`_TopSnapBar` 贴靠预览、`_geom_anim_active`/`_bulk_anim_active` 快照过渡调度）与 `WorkspaceSubWindow` |
+| [qt_wave.py](live_debug/qt_wave.py) | 2712 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
+| [qt_plots.py](live_debug/qt_plots.py) | 1418 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
+| [qt_pose.py](live_debug/qt_pose.py) | 2173 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪、时光机历史轨迹切片渲染与鼠标悬停/点击反向定位波形，及平滑透视缓存 |
+| [qt_hud.py](live_debug/qt_hud.py) | 1157 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`retainSizeWhenHidden` 防遮挡行内写入、显式主题样式重刷、右键格式/枚举/3D 绑定、单驱动折叠动画） |
+| [qt_dialogs.py](live_debug/qt_dialogs.py) | 2621 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`（支持多进制/Enum/Q-format 渲染）、`SettingsDialog`（应用/取消隔离与即时毛玻璃同步）、`CurveFitDialog`、`IntervalSpectrumDialog`、`UpdateDialog` |
+| [qt_theme.py](live_debug/qt_theme.py) | 2187 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、全链路 `_FROST_EPOCH`/`clear_frosted_cache`/`repolish_widget_tree`、`make_pause_icon`/`make_play_icon`/`make_step_icon`、LRU 底图缓存与 `paint_cached_canvas_frame` |
 | [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
 | [app.py](live_debug/app.py) | 76 | `LiveDebugApp` 兼容导出与 `main()` 入口封装 |
 | [filedialog_theme.py](live_debug/filedialog_theme.py) | 289 | 历史 Tk 风格化文件对话框（保留兼容；Qt 端统一使用 `ask_open_file` / `ask_save_file`） |
@@ -118,9 +118,9 @@
 | [test_sampling_engine.py](tests/test_sampling_engine.py) | 249 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义 |
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
 | [test_symbols_formats_and_anims.py](tests/test_symbols_formats_and_anims.py) | 362 | GCC DWARF-4/2 真实 ELF 指针环/位域/枚举解析、动态指针追踪与防野指针、RMW 位域写入、多进制/Q15 曲线缩放及 `DialogOpenAnimator` |
-| [test_time_machine.py](tests/test_time_machine.py) | 227 | `#18` 时光机：向量历史查找、`px/py/pz` 与 `m4` 历史轨迹切片、Wave↔3D 姿态↔XY↔HUD 双向同步回放与倍速播放 |
+| [test_time_machine.py](tests/test_time_machine.py) | 250 | `#18` 时光机：向量历史查找、`px/py/pz` 与 `m4` 历史轨迹切片、Wave↔3D 姿态↔XY↔HUD 双向同步、暂停/停止自动弹出与恢复/收起及矢量图标校验 |
 | [test_updater_and_windows.py](tests/test_updater_and_windows.py) | 444 | 更新检测、Git/ZIP 升级路径安全、Windows 注册表/盘符 J-Link 查找、`APPDATA`/字体适配与安装向导 |
-| [test_ux_fixes.py](tests/test_ux_fixes.py) | 352 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离、毛玻璃实时同步、内联改值不重叠及抽屉/胶囊/子窗动效快速通道 |
+| [test_ux_fixes.py](tests/test_ux_fixes.py) | 436 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离与 12 主题切换实时同步、顶边分屏选框零残影、内联改值不重叠及动效快速通道 |
 | [test_qt_app.py](tests/test_qt_app.py) | 2439 | 主窗口全流程 UI 测试：多子图/归一化、桌面工作区、XY/FFT 视图、A/B 标尺、8 模型拟合、区间频谱、自定义桌面背景与停核暂停 |
 
 ### 3.3 近期核心 Commit 脉络（从 PySide6 落地至当前）
@@ -135,7 +135,7 @@
 8. `0e5b941` / `9c8c4a3`：主背景无条纹抖动与缩放接缝修复、桌面背景页、`#15` Halt/Resume 内核暂停
 9. `6129138` / `3899003` / `c30b9e9`：自动检查更新、Windows 10/11 适配、图形安装器与 Inno Setup 脚本
 10. `4bff7c5` / `c37d651` / `e959890`：全新启动与切换 ELF 隔离、窗口序号复用、设置点击「应用」生效、毛玻璃动态透视同步、弹窗平滑动效、`#11`–`#13` 符号/格式增强、HUD 内联改值不遮挡与动效帧率全链路优化
-11. 本轮提交：**完成 `#18` 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」**，实现全局回放栏、Wave↔3D↔XY↔HUD 双向精准定位及 [test_time_machine.py](tests/test_time_machine.py) 覆盖
+11. `3387587` & 本轮提交：完成 **`#18` 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」**，随后重塑为暂停/停止自动弹收矢量回放栏、修复顶边选框拖影残留与 12 套主题切换下 HUD 胶囊/设置窗毛玻璃同步问题
 
 ---
 
@@ -195,8 +195,10 @@
    - **动画不得重算全尺寸 NumPy 底图或每帧重建子画布 FBO**：`paint_cached_canvas_frame` 与 `_geom_anim_active`/`_bulk_anim_active` 让子窗口几何动画和日志抽屉滑动期间仅拉伸现有 `_frame_pix`，动画结束 `on_done` 再触发 `update()` 落回全分辨率；`RightDrawerController` 和 `HudWatchOverlay.toggle_collapse` 在折叠/展开期间复用预模糊玻璃贴图并抑制 QSS 样式表每帧重解析。
    - **行内编辑与 `QHBoxLayout` 占位**：`WatchRowWidget.val_lbl` 已启用 `setRetainSizeWhenHidden(True)`，否则隐藏 `val_lbl` 会使前置的 `波1` 标签右移撞进编辑框；输入框需配置主题不透明 `entry_bg` 底色并从变量名/标签右侧起始、悬停图标左侧结束。
    - **配置持久化注意点**：老窗口进程退出时会在 `closeEvent` 写回内存中的 `cfg`，修改源码或外部重置 `config.json`（如 `"animations": true`）前需确保旧 GUI 实例已关闭。
-4. **时光机双向同步与多窗遮挡注意（`#18`）**：
-   - 后台采集运行期间进入时光机后，`_drain_queue` 仅继续写入 `WatchItem` 与波形缓冲而不直接覆盖正在回放的 HUD/3D 状态；退出回放并点击「回到实时」时，若当前处于 `_running` 或 `_paused` 态则同步取回 `last_vals`；多窗口联动回放建议并排平铺（若被上层大窗口完全遮挡导致 `visibleRegion()` 为空，Qt 会跳过被完全遮挡画布的 `paintEvent`）。
+4. **时光机双向同步、顶边选框零残影与主题实时同步注意**：
+   - 后台采集运行期间进入时光机后，`_drain_queue` 仅继续写入 `WatchItem` 与波形缓冲而不直接覆盖正在回放的 HUD/3D 状态；暂停/停止时如有记录即自动显示回放栏，恢复/运行或点击「收起」则退出回放并收起工具栏；多窗口联动回放建议并排平铺（若被上层大窗口完全遮挡导致 `visibleRegion()` 为空，Qt 会跳过被完全遮挡画布的 `paintEvent`）。
+   - `_SnapPreviewOverlay` 与 `_TopSnapBar` 均限制在 `WorkspaceStage` 可见坐标内并主动失效旧矩形脏区，且预览层置于拖动子窗口下方（`stackUnder(sub)`），避免 X11 分数缩放下触发顶边选框产生拖影。
+   - `repolish_widget_tree` 中必须显式调用 `QWidget.update(w)` 而非 `w.update()`（因为 `QComboBox` 下拉使用的 `QListView` / `QAbstractItemView` 将 `update()` 重载为接收 `QModelIndex`）。
 
 ---
 
@@ -207,7 +209,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **81 项** 自动化测试通过（0 失败，0 跳过）；另在 `DISPLAY=:1` 实窗桌面完成时光机前向/反向同步与退出回实时冒烟验证通过。
+- 最近一次实测已确认全部 **83 项** 自动化测试通过（0 失败，0 跳过）；另在 `DISPLAY=:1` 实窗桌面完成顶边选框 0 残影像素、多主题切换 HUD/设置实时刷新及暂停/停止/恢复时光机交互冒烟验证通过。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）以及真机多级指针/位域在线写回表现。

@@ -82,8 +82,11 @@ from .qt_theme import (
     hex_to_rgba,
     invalidate_backdrop_caches,
     make_pause_icon,
+    make_play_icon,
+    make_step_icon,
     make_themed_menu,
     mono_font,
+    repolish_widget_tree,
     show_message_box,
     style_menu,
 )
@@ -288,19 +291,10 @@ class LiveDebugMainWindow(QWidget):
 
         self.stop_btn = QPushButton("■ 停止")
         self.stop_btn.setFocusPolicy(Qt.NoFocus)
-        self.stop_btn.setToolTip("停止采集（保持探针连接，重新运行将清零窗口）")
+        self.stop_btn.setToolTip("停止采集（保持探针连接，重新运行将清零窗口；有采样数据时自动弹出回放栏）")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_polling)
         tl.addWidget(self.stop_btn)
-
-        self.tm_btn = QPushButton("⏱ 时光机")
-        self.tm_btn.setObjectName("ghost")
-        self.tm_btn.setCheckable(True)
-        self.tm_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_btn.setCursor(Qt.PointingHandCursor)
-        self.tm_btn.setToolTip("打开/关闭 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」")
-        self.tm_btn.clicked.connect(self._toggle_replay_bar)
-        tl.addWidget(self.tm_btn)
 
         self.settings_btn = QPushButton("⚙")
         self.settings_btn.setObjectName("ghost")
@@ -755,6 +749,7 @@ class LiveDebugMainWindow(QWidget):
         if app is not None:
             apply_qt_palette(app, self.cfg)
             app.setStyleSheet(build_qss(self.cfg))
+        repolish_widget_tree(self)
         self.stage.apply_theme()
         self.hud.apply_theme()
         style_menu(self.conn_menu, self.cfg)
@@ -829,8 +824,8 @@ class LiveDebugMainWindow(QWidget):
 
     def _clear_all_watches_and_views(self) -> None:
         """Clear watch list, sample history, DWARF child cache, and all component variable bindings."""
-        self._exit_replay(hide_bar=False)
         self._stop_polling()
+        self._exit_replay(hide_bar=True)
         self._dwarf_timer.stop()
         self._dwarf_result = {}
         self._dwarf_applied = False
@@ -1841,9 +1836,9 @@ class LiveDebugMainWindow(QWidget):
     def _build_time_machine_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("tmBar")
-        bar.setFixedHeight(42)
+        bar.setFixedHeight(44)
         lay = QHBoxLayout(bar)
-        lay.setContentsMargins(14, 4, 14, 4)
+        lay.setContentsMargins(14, 6, 14, 6)
         lay.setSpacing(8)
 
         self.tm_badge = QLabel("LIVE")
@@ -1851,26 +1846,36 @@ class LiveDebugMainWindow(QWidget):
         self.tm_badge.setMinimumWidth(62)
         lay.addWidget(self.tm_badge)
 
-        self.tm_prev_btn = QPushButton("⏮")
-        self.tm_prev_btn.setObjectName("ghost")
+        self.tm_prev_btn = QPushButton("")
         self.tm_prev_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_prev_btn.setFixedSize(28, 26)
+        self.tm_prev_btn.setCursor(Qt.PointingHandCursor)
+        self.tm_prev_btn.setFixedHeight(28)
+        self.tm_prev_btn.setMinimumWidth(38)
+        self.tm_prev_btn.setIconSize(QSize(13, 13))
+        self.tm_prev_btn.setStyleSheet("padding: 4px 10px;")
         self.tm_prev_btn.setToolTip("上一采样点")
         self.tm_prev_btn.clicked.connect(lambda: self._step_replay_sample(-1))
         lay.addWidget(self.tm_prev_btn)
 
-        self.tm_play_btn = QPushButton("▶")
+        self.tm_play_btn = QPushButton("")
         self.tm_play_btn.setObjectName("primary")
         self.tm_play_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_play_btn.setFixedSize(34, 26)
+        self.tm_play_btn.setCursor(Qt.PointingHandCursor)
+        self.tm_play_btn.setFixedHeight(28)
+        self.tm_play_btn.setMinimumWidth(46)
+        self.tm_play_btn.setIconSize(QSize(13, 13))
+        self.tm_play_btn.setStyleSheet("padding: 4px 12px;")
         self.tm_play_btn.setToolTip("播放 / 暂停同步回放")
         self.tm_play_btn.clicked.connect(self._toggle_replay_play)
         lay.addWidget(self.tm_play_btn)
 
-        self.tm_next_btn = QPushButton("⏭")
-        self.tm_next_btn.setObjectName("ghost")
+        self.tm_next_btn = QPushButton("")
         self.tm_next_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_next_btn.setFixedSize(28, 26)
+        self.tm_next_btn.setCursor(Qt.PointingHandCursor)
+        self.tm_next_btn.setFixedHeight(28)
+        self.tm_next_btn.setMinimumWidth(38)
+        self.tm_next_btn.setIconSize(QSize(13, 13))
+        self.tm_next_btn.setStyleSheet("padding: 4px 10px;")
         self.tm_next_btn.setToolTip("下一采样点")
         self.tm_next_btn.clicked.connect(lambda: self._step_replay_sample(1))
         lay.addWidget(self.tm_next_btn)
@@ -1897,20 +1902,14 @@ class LiveDebugMainWindow(QWidget):
         self.tm_speed_cb.currentIndexChanged.connect(self._on_tm_speed_changed)
         lay.addWidget(self.tm_speed_cb)
 
-        self.tm_live_btn = QPushButton("回到实时")
-        self.tm_live_btn.setObjectName("ghost")
-        self.tm_live_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_live_btn.setToolTip("退出历史回放并同步回最新实时样本")
-        self.tm_live_btn.clicked.connect(lambda: self._exit_replay(hide_bar=False))
-        lay.addWidget(self.tm_live_btn)
-
-        self.tm_close_btn = QPushButton("✕")
-        self.tm_close_btn.setObjectName("ghost")
-        self.tm_close_btn.setFocusPolicy(Qt.NoFocus)
-        self.tm_close_btn.setFixedSize(26, 26)
-        self.tm_close_btn.setToolTip("关闭时光机工具栏")
-        self.tm_close_btn.clicked.connect(lambda: self._exit_replay(hide_bar=True))
-        lay.addWidget(self.tm_close_btn)
+        self.tm_collapse_btn = QPushButton("收起")
+        self.tm_collapse_btn.setFocusPolicy(Qt.NoFocus)
+        self.tm_collapse_btn.setCursor(Qt.PointingHandCursor)
+        self.tm_collapse_btn.setFixedHeight(28)
+        self.tm_collapse_btn.setStyleSheet("padding: 4px 12px;")
+        self.tm_collapse_btn.setToolTip("退出历史回放并收起回放栏")
+        self.tm_collapse_btn.clicked.connect(lambda: self._exit_replay(hide_bar=True))
+        lay.addWidget(self.tm_collapse_btn)
 
         self._sync_tm_theme()
         return bar
@@ -1922,8 +1921,15 @@ class LiveDebugMainWindow(QWidget):
         is_dark = cfg.get("theme", "dark") == "dark"
         bg = cfg.get("head_bg", "#191E2B" if is_dark else "#D5DBE8")
         border = cfg.get("border", "#3E4761" if is_dark else "#9EA8BE")
+        fg = cfg.get("fg", "#E6EAF4" if is_dark else "#181C26")
+        on_primary = cfg.get("on_primary", "#062B66" if is_dark else "#FFFFFF")
         self.tm_bar.setStyleSheet(
             f"QFrame#tmBar {{ background-color: {bg}; border-top: 1px solid {border}; }}"
+        )
+        self.tm_prev_btn.setIcon(make_step_icon(fg, forward=False))
+        self.tm_next_btn.setIcon(make_step_icon(fg, forward=True))
+        self.tm_play_btn.setIcon(
+            make_pause_icon(on_primary) if self._replay_playing else make_play_icon(on_primary)
         )
         tm_col = "#C084FC" if is_dark else "#7C3AED"
         if self._replay_active:
@@ -1932,9 +1938,6 @@ class LiveDebugMainWindow(QWidget):
                 f"font-size: 8pt; font-weight: 700; padding: 2px 7px; border-radius: 6px; "
                 f"color: {tm_col}; background-color: {hex_to_rgba(tm_col, 42)};"
             )
-            self.tm_btn.setStyleSheet(
-                f"color: {tm_col}; background-color: {hex_to_rgba(tm_col, 34)}; font-weight: 700;"
-            )
         else:
             ok_col = cfg.get("ok", "#7AD49B")
             self.tm_badge.setText("LIVE")
@@ -1942,7 +1945,6 @@ class LiveDebugMainWindow(QWidget):
                 f"font-size: 8pt; font-weight: 700; padding: 2px 7px; border-radius: 6px; "
                 f"color: {ok_col}; background-color: {hex_to_rgba(ok_col, 32)};"
             )
-            self.tm_btn.setStyleSheet("")
 
     def _get_watch_item(self, name: str) -> WatchItem | None:
         nm = (name or "").strip()
@@ -1963,7 +1965,6 @@ class LiveDebugMainWindow(QWidget):
 
     def _refresh_tm_controls(self) -> None:
         bounds = watch_time_bounds(self.watch)
-        self.tm_play_btn.setText("⏸" if self._replay_playing else "▶")
         if bounds is None:
             self.tm_time_lbl.setText("0.000s / 0.000s")
             self.tm_slider.blockSignals(True)
@@ -1982,17 +1983,12 @@ class LiveDebugMainWindow(QWidget):
         self.tm_time_lbl.setText(f"{cur_t:.3f}s / {t1:.3f}s")
         self._sync_tm_theme()
 
-    def _toggle_replay_bar(self) -> None:
-        want_open = self.tm_btn.isChecked()
-        if not want_open:
-            self._exit_replay(hide_bar=True)
+    def _show_replay_bar(self) -> None:
+        """Auto-reveal the Time Machine bar on pause or stop when recorded samples exist."""
+        if watch_time_bounds(self.watch) is None:
             return
         self.tm_bar.setVisible(True)
-        bounds = watch_time_bounds(self.watch)
-        if bounds is not None and not self._replay_active:
-            self._seek_replay_time(bounds[1], ensure_wave_visible=True)
-        else:
-            self._refresh_tm_controls()
+        self._refresh_tm_controls()
 
     def _on_tm_slider_changed(self, value: int) -> None:
         bounds = watch_time_bounds(self.watch)
@@ -2062,9 +2058,6 @@ class LiveDebugMainWindow(QWidget):
         self._replay_active = True
         self._replay_t = rt
         self.tm_bar.setVisible(True)
-        self.tm_btn.blockSignals(True)
-        self.tm_btn.setChecked(True)
-        self.tm_btn.blockSignals(False)
         self._refresh_tm_controls()
 
         for wv in self._all_views(WaveView):
@@ -2115,9 +2108,6 @@ class LiveDebugMainWindow(QWidget):
         self._pose_var_cache.clear()
         if hide_bar:
             self.tm_bar.setVisible(False)
-            self.tm_btn.blockSignals(True)
-            self.tm_btn.setChecked(False)
-            self.tm_btn.blockSignals(False)
         self._refresh_tm_controls()
         if was_active:
             for wv in self._all_views(WaveView):
@@ -2169,6 +2159,7 @@ class LiveDebugMainWindow(QWidget):
         if hasattr(self.backend, "reset_clock"):
             self.backend.reset_clock()
         self._sync_view_watches(sync_ui=False)
+        self._exit_replay(hide_bar=True)
         self._clear_plots()
         self._sync_hud_and_views()
         self._running = True
@@ -2245,6 +2236,7 @@ class LiveDebugMainWindow(QWidget):
             self._flush_queued_batches()
             self._status_text = f"MCU 已暂停 ({detail})" if detail else "MCU 已暂停 (Halt)"
             self._log(f"MCU 内核已暂停{f' ({detail})' if detail else ''}", "warn")
+            self._show_replay_bar()
         else:
             if hasattr(self.backend, "resume_core"):
                 try:
@@ -2266,6 +2258,7 @@ class LiveDebugMainWindow(QWidget):
             self._paused = False
             self._pose_var_cache.clear()
             self._child_last_vals.clear()
+            self._exit_replay(hide_bar=True)
             for pv in self._all_views(PoseView):
                 pv.set_paused(False)
             self._smp_t0 = time.monotonic()
@@ -2309,6 +2302,8 @@ class LiveDebugMainWindow(QWidget):
                 self._log("已停止采集（保持探针连接）", "info")
         else:
             self._status_text = "就绪"
+        if was_running:
+            self._show_replay_bar()
         self._update_status_bar()
 
     def _stop_session(self) -> None:
@@ -2862,7 +2857,7 @@ class LiveDebugMainWindow(QWidget):
 
     # ------------------------------------------------------------------ Actions & Dialogs
     def _clear_plots(self) -> None:
-        self._exit_replay(hide_bar=False)
+        self._exit_replay(hide_bar=True)
         for item in self.watch:
             item.clear_samples()
         self._pose_var_cache.clear()
