@@ -62,7 +62,7 @@
 ### 4. 外观与工程配置
 - **连接模式可选**：支持 `Download & Reset`（连接并复位运行）与 `Attach`（不打断当前运行直接挂载读取）。
 - **12 套精选主题**：深邃暮蓝、赛博霓虹、深灰青脉、代码极客、电光暗紫、暗林护眼、柔雾晴空、靛蓝仪表、水鸭青润、海空澄蓝、暖纸阅读、薰衣淡紫，配置退出自动保存（Linux 为 `~/.config/live_debug/config.json`，Windows 为 `%APPDATA%\live_debug\config.json`）。
-- **自动检查更新**：进入软件后在后台自动检查 `RoboMaster-DTS/LiveDebug` 最新版本；已是最新版本时静默不弹窗，检测到更新时弹出交互窗口可选择「立即更新 / 暂不更新 / 跳过此版本」，也可在 `⚙ 设置 -> 采集与存储 -> 版本更新` 中随时手动检查。
+- **自动检查更新**：进入软件后在后台自动检查 `SUT-DTS/LiveDebug` 最新版本；已是最新版本时静默不弹窗，检测到更新时弹出交互窗口可选择「立即更新 / 暂不更新 / 跳过此版本」，也可在 `⚙ 设置 -> 采集与存储 -> 版本更新` 中随时手动检查。
 
 ---
 
@@ -91,7 +91,7 @@
 2. **克隆并安装依赖**：
 
 ```bash
-git clone https://github.com/RoboMaster-DTS/LiveDebug.git
+git clone https://github.com/SUT-DTS/LiveDebug.git
 cd LiveDebug
 
 # 仅离线 Mock 体验：
@@ -144,7 +144,7 @@ pyinstaller packaging/live_debug.spec   # 或 make app
 3. **克隆仓库并安装依赖**（在 PowerShell / CMD 中运行）：
 
 ```powershell
-git clone https://github.com/RoboMaster-DTS/LiveDebug.git
+git clone https://github.com/SUT-DTS/LiveDebug.git
 cd LiveDebug
 pip install -e ".[jlink]"
 ```
@@ -181,17 +181,17 @@ pyinstaller packaging/live_debug.spec
 ### 软件更新方式
 
 - **软件内置自动更新（推荐）**：
-  - 每次打开 LiveDebug 会自动在后台检查 `RoboMaster-DTS/LiveDebug` 最新版本；已是最新版本时不会弹出任何提示窗口，仅当检测到新版本时弹出更新窗，支持「立即更新 / 暂不更新 / 跳过此版本」。
-  - 也可打开右上角 `⚙ 设置 -> 采集与存储 -> 立即检查更新` 手动触发检测（内置自动兼容旧个人仓库地址升级）。
-- **手动命令行更新**（适用于 Git 克隆用户，含旧仓库迁移至组织仓库）：
+  - 每次打开 LiveDebug 会自动在后台检查 `SUT-DTS/LiveDebug` 最新版本；已是最新版本时不会弹出任何提示窗口，仅当检测到新版本时弹出更新窗，支持「立即更新 / 暂不更新 / 跳过此版本」。
+  - 也可打开右上角 `⚙ 设置 -> 采集与存储 -> 立即检查更新` 手动触发检测（内置自动兼容旧个人/旧组织仓库地址迁移）。
+- **手动命令行更新**（适用于 Git 克隆用户，含旧仓库迁移至 `SUT-DTS` 组织仓库）：
 
 ```bash
 cd LiveDebug
-git remote set-url origin https://github.com/RoboMaster-DTS/LiveDebug.git
+git remote set-url origin https://github.com/SUT-DTS/LiveDebug.git
 git pull --ff-only origin main
 ```
 
-- **ZIP 解压用户手动更新**：从 [RoboMaster-DTS/LiveDebug Releases](https://github.com/RoboMaster-DTS/LiveDebug/releases) 或仓库主分支重新下载并覆盖解压目录，用户设置保存在系统配置目录中，覆盖更新不会丢失主题与工程偏好。
+- **ZIP 解压用户手动更新**：从 [SUT-DTS/LiveDebug Releases](https://github.com/SUT-DTS/LiveDebug/releases) 或仓库主分支重新下载并覆盖解压目录，用户设置保存在系统配置目录中，覆盖更新不会丢失主题与工程偏好。
 
 ---
 

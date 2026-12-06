@@ -141,14 +141,20 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertIn("0.3.0", (client / "live_debug" / "__init__.py").read_text(encoding="utf-8"))
 
     def test_github_api_check_and_zip_extract_safety(self) -> None:
-        # Up-to-date non-git install -> has_update=False
+        # Up-to-date non-git install -> has_update=False even if GitHub REST API is rate-limited (403)
+        import urllib.error
+
+        def _rate_limited(_u, _t):
+            raise urllib.error.HTTPError(_u, 403, "rate limit exceeded", None, None)
+
         same_info = _check_github_api_update(
             install_mode="source_zip",
             current_version="0.2.1",
-            fetch_json=lambda _u, _t: {"tag_name": "v0.2.1", "body": "ok"},
+            fetch_json=_rate_limited,
             fetch_text=lambda _u, _t: '__version__ = "0.2.1"',
         )
         self.assertFalse(same_info.has_update)
+        self.assertEqual(same_info.error, "")
 
         # Newer version from API -> has_update=True
         new_info = _check_github_api_update(

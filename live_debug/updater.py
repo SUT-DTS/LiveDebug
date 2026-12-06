@@ -19,7 +19,7 @@ from typing import Callable, Sequence
 
 from . import __version__
 
-GITHUB_OWNER = "RoboMaster-DTS"
+GITHUB_OWNER = "SUT-DTS"
 GITHUB_REPO = "LiveDebug"
 OFFICIAL_REPO_WEB_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
 OFFICIAL_GIT_URL = f"{OFFICIAL_REPO_WEB_URL}.git"
@@ -29,7 +29,12 @@ GITHUB_MAIN_COMMIT_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_R
 RAW_INIT_URL = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/main/live_debug/__init__.py"
 MAIN_ZIP_URL = f"https://codeload.github.com/{GITHUB_OWNER}/{GITHUB_REPO}/zip/refs/heads/main"
 
-_LEGACY_REPO_FRAGMENTS = ("github.com/oxideeee/livedebug", "github.com:oxideeee/livedebug")
+_LEGACY_REPO_FRAGMENTS = (
+    "github.com/oxideeee/livedebug",
+    "github.com:oxideeee/livedebug",
+    "github.com/robomaster-dts/livedebug",
+    "github.com:robomaster-dts/livedebug",
+)
 _HTTP_HEADERS = {
     "User-Agent": f"LiveDebug/{__version__}",
     "Accept": "application/vnd.github+json",
@@ -297,7 +302,7 @@ def _check_github_api_update(
     fetch_json: Callable[[str, float], dict] = _fetch_json,
     fetch_text: Callable[[str, float], str] = _fetch_text,
 ) -> UpdateInfo:
-    """Check GitHub Releases + raw __init__.py for non-git (ZIP / frozen exe) installs."""
+    """Check raw __init__.py and GitHub Releases for non-git (ZIP / frozen exe) installs."""
     latest_ver = ""
     notes = ""
     dl_url = OFFICIAL_RELEASES_URL
@@ -305,34 +310,28 @@ def _check_github_api_update(
     errors: list[str] = []
 
     try:
+        raw_text = fetch_text(RAW_INIT_URL, timeout)
+        raw_ver = parse_version_from_init_py(raw_text)
+        if raw_ver:
+            latest_ver = raw_ver
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        errors.append(str(exc))
+
+    try:
         rel = fetch_json(GITHUB_LATEST_RELEASE_API, timeout)
         tag = str(rel.get("tag_name") or rel.get("name") or "").strip().lstrip("vV")
-        if tag:
+        if tag and (not latest_ver or is_version_newer(tag, latest_ver)):
             latest_ver = tag
-        notes = str(rel.get("body") or "").strip()
+            notes = str(rel.get("body") or "").strip()
+        elif tag and tag == latest_ver and not notes:
+            notes = str(rel.get("body") or "").strip()
         if rel.get("html_url"):
             dl_url = str(rel["html_url"])
         if rel.get("zipball_url"):
             zip_url = str(rel["zipball_url"])
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        errors.append(str(exc))
-
-    try:
-        raw_text = fetch_text(RAW_INIT_URL, timeout)
-        raw_ver = parse_version_from_init_py(raw_text)
-        if raw_ver and (not latest_ver or is_version_newer(raw_ver, latest_ver)):
-            latest_ver = raw_ver
-            if not notes:
-                try:
-                    c_info = fetch_json(GITHUB_MAIN_COMMIT_API, timeout)
-                    msg = str(((c_info.get("commit") or {}).get("message")) or "").strip()
-                    sha = str(c_info.get("sha") or "")[:7]
-                    if msg:
-                        notes = f"• {sha} {msg.splitlines()[0]}".strip()
-                except Exception:  # noqa: BLE001
-                    pass
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        errors.append(str(exc))
+        if not latest_ver:
+            errors.append(str(exc))
 
     if not latest_ver:
         return UpdateInfo(
@@ -343,6 +342,16 @@ def _check_github_api_update(
         )
 
     newer = is_version_newer(latest_ver, current_version)
+    if newer and not notes:
+        try:
+            c_info = fetch_json(GITHUB_MAIN_COMMIT_API, timeout)
+            msg = str(((c_info.get("commit") or {}).get("message")) or "").strip()
+            sha = str(c_info.get("sha") or "")[:7]
+            if msg:
+                notes = f"• {sha} {msg.splitlines()[0]}".strip()
+        except Exception:  # noqa: BLE001
+            pass
+
     return UpdateInfo(
         has_update=newer,
         install_mode=install_mode,
