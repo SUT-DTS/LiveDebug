@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 import re
+from typing import Sequence
 import xml.etree.ElementTree as ET
 
 
@@ -439,6 +441,177 @@ def load_svd_file(path: str | Path) -> SvdDevice:
     """Read and parse a `.svd` XML file from disk."""
     raw = Path(path).read_text(encoding="utf-8", errors="replace")
     return parse_svd_xml(raw)
+
+
+_TOOLCHAIN_SVD_CACHE: list[tuple[str, str]] | None = None
+
+
+def _svd_source_tag(dir_path: Path) -> str:
+    low = str(dir_path).lower()
+    if "stm32cubeide" in low or "stmicroelectronics_cmsis_svd" in low:
+        return "CubeIDE"
+    if "ozone" in low:
+        return "Ozone"
+    return dir_path.name or "本地"
+
+
+def _iter_toolchain_svd_dirs() -> list[Path]:
+    """Locate pre-installed STM32CubeIDE / SEGGER Ozone peripheral SVD directories."""
+    patterns: list[tuple[Path, str]] = [
+        (Path("/opt/st"), "stm32cubeide_*/plugins/com.st.stm32cube.ide.*.productdb.debug_*/resources/cmsis/STMicroelectronics_CMSIS_SVD"),
+        (Path("/opt/SEGGER"), "Ozone*/Config/Peripherals"),
+        (Path("/usr/share"), "cmsis-svd*"),
+    ]
+    if os.name == "nt":
+        for drv in ("C:/", "D:/", "E:/"):
+            patterns.append((Path(f"{drv}ST"), "STM32CubeIDE*/STM32CubeIDE/plugins/com.st.stm32cube.ide.*.productdb.debug_*/resources/cmsis/STMicroelectronics_CMSIS_SVD"))
+        patterns.extend([
+            (Path("C:/Program Files/SEGGER"), "Ozone*/Config/Peripherals"),
+            (Path("C:/Program Files (x86)/SEGGER"), "Ozone*/Config/Peripherals"),
+        ])
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for root, pat in patterns:
+        if not root.is_dir():
+            continue
+        try:
+            for cand in sorted(root.glob(pat)):
+                if cand.is_dir():
+                    key = os.path.normcase(str(cand.resolve()))
+                    if key not in seen:
+                        seen.add(key)
+                        dirs.append(cand)
+        except OSError:
+            continue
+    return dirs
+
+
+def _scan_toolchain_svd_files() -> list[tuple[str, str]]:
+    global _TOOLCHAIN_SVD_CACHE
+    if _TOOLCHAIN_SVD_CACHE is not None:
+        return list(_TOOLCHAIN_SVD_CACHE)
+    out: list[tuple[str, str]] = []
+    for d in _iter_toolchain_svd_dirs():
+        tag = _svd_source_tag(d)
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    if not entry.name.lower().endswith((".svd", ".xml")):
+                        continue
+                    try:
+                        if entry.stat().st_size < 256:
+                            continue
+                    except OSError:
+                        continue
+                    out.append((tag, str(Path(entry.path).resolve())))
+        except OSError:
+            continue
+    out.sort(key=lambda item: (Path(item[1]).stem.lower(), item[0].lower()))
+    _TOOLCHAIN_SVD_CACHE = out
+    return list(out)
+
+
+def _match_device_score(stem_upper: str, hint_upper: str) -> int:
+    if not hint_upper or not stem_upper:
+        return 0
+    if stem_upper == hint_upper:
+        return 3
+    if len(stem_upper) >= 7 and hint_upper.startswith(stem_upper):
+        return 2
+    pfx = hint_upper[:9] if len(hint_upper) >= 9 else hint_upper
+    if len(pfx) >= 7 and stem_upper.startswith(pfx):
+        return 1
+    return 0
+
+
+def discover_svd_files(
+    extra_dirs: Sequence[str] = (),
+    device_hint: str = "",
+    recent_paths: Sequence[str] = (),
+    _scan_dirs: Sequence[str | Path] | None = None,
+) -> list[tuple[str, str]]:
+    """Discover local `.svd` / `.xml` files ordered by recent use, MCU match, and name.
+
+    Returns list of ``(display_label, resolved_path)`` pairs.
+    """
+    seen: set[str] = set()
+    recent_entries: list[tuple[str, str]] = []
+    matched_entries: list[tuple[int, str, str]] = []
+    other_entries: list[tuple[str, str]] = []
+    hint_up = (device_hint or "").strip().upper()
+
+    def _valid_svd_file(p: Path) -> str | None:
+        try:
+            if not p.is_file() or p.stat().st_size < 256:
+                return None
+            return str(p.resolve())
+        except OSError:
+            return None
+
+    for raw in recent_paths:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        rp = _valid_svd_file(Path(s))
+        if rp is None:
+            continue
+        k = os.path.normcase(rp)
+        if k in seen:
+            continue
+        seen.add(k)
+        recent_entries.append((f"最近 · {Path(rp).name}", rp))
+
+    candidates: list[tuple[str, str]] = []
+    for d_raw in extra_dirs:
+        ds = str(d_raw or "").strip()
+        if not ds:
+            continue
+        d = Path(ds)
+        if not d.is_dir():
+            continue
+        try:
+            for entry in sorted(os.scandir(d), key=lambda e: e.name.lower()):
+                if entry.is_file() and entry.name.lower().endswith((".svd", ".xml")):
+                    rp = _valid_svd_file(Path(entry.path))
+                    if rp is not None:
+                        candidates.append((_svd_source_tag(d), rp))
+        except OSError:
+            continue
+
+    if _scan_dirs is not None:
+        for sd in _scan_dirs:
+            d = Path(sd)
+            if not d.is_dir():
+                continue
+            tag = _svd_source_tag(d)
+            try:
+                for entry in sorted(os.scandir(d), key=lambda e: e.name.lower()):
+                    if entry.is_file() and entry.name.lower().endswith((".svd", ".xml")):
+                        rp = _valid_svd_file(Path(entry.path))
+                        if rp is not None:
+                            candidates.append((tag, rp))
+            except OSError:
+                continue
+    else:
+        candidates.extend(_scan_toolchain_svd_files())
+
+    for tag, rp in candidates:
+        k = os.path.normcase(rp)
+        if k in seen:
+            continue
+        seen.add(k)
+        p = Path(rp)
+        score = _match_device_score(p.stem.upper(), hint_up)
+        if score > 0:
+            matched_entries.append((score, f"匹配 · {p.name} ({tag})", rp))
+        else:
+            other_entries.append((f"{p.name} ({tag})", rp))
+
+    matched_entries.sort(key=lambda item: (-item[0], Path(item[2]).stem.lower(), item[1]))
+    other_entries.sort(key=lambda item: (Path(item[1]).stem.lower(), item[0]))
+    return recent_entries + [(lbl, rp) for _, lbl, rp in matched_entries] + other_entries
 
 
 def extract_field(reg_val: int, field: SvdField) -> int:

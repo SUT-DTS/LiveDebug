@@ -207,7 +207,7 @@ THEME_PRESETS: dict[str, tuple[str, dict]] = {
 _CFG_KEYS = (
     "theme", "theme_id", "font_family", "font_size", "log_size",
     "cfg_version", "hist_seconds", "archive", "last_dir",
-    "last_dir_elf", "last_dir_model", "last_dir_csv", "last_dir_svd",
+    "last_dir_elf", "last_dir_model", "last_dir_csv", "last_dir_svd", "recent_svds",
     "win_bg", "fg", "entry_bg", "plot_bg", "plot_fg", "grid",
     "btn_bg", "btn_active", "accent", "primary", "primary_active",
     "on_primary", "primary_container", "on_primary_container",
@@ -352,12 +352,13 @@ def build_initial_config(available_families: set[str] | None = None,
         "bg_opacity": 85,
         "bg_dim": 25,
         "bg_win_opacity": 100,
+        "recent_svds": [],
     })
     saved = load_config()
     if int(saved.get("cfg_version", 1)) < 7:
         keep = ("theme", "theme_id", "font_family", "font_size", "log_size", "hist_seconds",
                 "archive", "last_dir", "last_dir_elf", "last_dir_model",
-                "last_dir_csv", "last_dir_bg", "last_dir_svd", "pose_objects", "workspace_windows", "presets", "active_preset",
+                "last_dir_csv", "last_dir_bg", "last_dir_svd", "recent_svds", "pose_objects", "workspace_windows", "presets", "active_preset",
                 "trail_seconds",
                 "animations", "wave_line_width", "wave_style",
                 "default_poll_ms", "default_speed_khz", "default_wave_hz", "csv_precision",

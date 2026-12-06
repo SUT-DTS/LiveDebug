@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -36,6 +37,7 @@ from .svd import (
     SvdRegister,
     apply_field_write,
     build_mock_svd_device,
+    discover_svd_files,
     extract_field,
     format_field_value,
     load_svd_file,
@@ -55,9 +57,6 @@ from .qt_theme import (
 
 def _view_paint_backdrop(widget: QWidget, cfg: dict) -> None:
     """Paint unified M3 canvas backdrop honoring bg_win_opacity translucency."""
-    translucent = int(cfg.get("bg_win_opacity", 100)) < 100
-    if widget.testAttribute(Qt.WA_OpaquePaintEvent) == translucent:
-        widget.setAttribute(Qt.WA_OpaquePaintEvent, not translucent)
     p = QPainter(widget)
     paint_canvas_backdrop(p, QRectF(0.0, 0.0, float(widget.width()), float(widget.height())), cfg)
 
@@ -94,6 +93,9 @@ class SvdPeripheralView(QWidget):
         log_fn: Callable[[str, str], None],
         on_jump_mem: Callable[[int, str], None] | None = None,
         state: dict | None = None,
+        get_device_hint: Callable[[], str] | None = None,
+        get_extra_dirs: Callable[[], list[str]] | None = None,
+        on_cfg_save: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._get_cfg = get_cfg
@@ -104,6 +106,9 @@ class SvdPeripheralView(QWidget):
         self._remember_dir = remember_dir
         self._log = log_fn
         self._on_jump_mem = on_jump_mem
+        self._get_device_hint = get_device_hint
+        self._get_extra_dirs = get_extra_dirs
+        self._on_cfg_save = on_cfg_save
 
         self.device: SvdDevice | None = None
         self.svd_path: str = ""
@@ -120,46 +125,53 @@ class SvdPeripheralView(QWidget):
         lay.setContentsMargins(10, 8, 10, 10)
         lay.setSpacing(8)
 
-        # Toolbar
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        self.load_btn = QPushButton("加载 .svd…")
-        self.load_btn.setObjectName("primary")
+        # Toolbar (2 compact rows so narrow half-screen windows never clip controls)
+        top1 = QHBoxLayout()
+        top1.setSpacing(6)
+        top1.addWidget(QLabel("SVD"))
+
+        self.svd_cb = QComboBox()
+        self.svd_cb.setMinimumWidth(210)
+        self.svd_cb.setSizeAdjustPolicy(QComboBox.AdjustToContentsOnFirstShow)
+        self.svd_cb.setMaxVisibleItems(16)
+        self.svd_cb.setToolTip("选择内置示例或本机自动发现的 .svd，或在末尾直接导入外部文件")
+        self.svd_cb.activated.connect(self._on_svd_picked)
+        top1.addWidget(self.svd_cb, 1)
+
+        self.load_btn = QPushButton("导入…")
         self.load_btn.setCursor(Qt.PointingHandCursor)
+        self.load_btn.setToolTip("浏览并导入本地 .svd / .xml 描述文件")
         self.load_btn.clicked.connect(self.prompt_load_svd)
-        top.addWidget(self.load_btn)
+        top1.addWidget(self.load_btn)
 
-        self.demo_btn = QPushButton("示例 SVD")
-        self.demo_btn.setCursor(Qt.PointingHandCursor)
-        self.demo_btn.setToolTip("载入内置 STM32F4 示范外设表（配合 Mock 模式直接体验）")
-        self.demo_btn.clicked.connect(self.load_mock_svd)
-        top.addWidget(self.demo_btn)
-
-        self.dev_lbl = QLabel("未加载 .svd 文件")
+        self.dev_lbl = QLabel("—")
         self.dev_lbl.setObjectName("muted")
         self.dev_lbl.setFont(mono_font(9))
-        top.addWidget(self.dev_lbl, 1)
+        top1.addWidget(self.dev_lbl)
+        lay.addLayout(top1)
 
+        top2 = QHBoxLayout()
+        top2.setSpacing(8)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("筛选外设 / 寄存器 / 位域…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setFixedWidth(200)
+        self.search_edit.setMinimumWidth(140)
         self.search_edit.textChanged.connect(self._on_search_changed)
-        top.addWidget(self.search_edit)
+        top2.addWidget(self.search_edit, 1)
 
         self.side_chk = QCheckBox("含读副作用")
         self.side_chk.setToolTip("谨慎开启：包含带有 SVD readAction（如清标志/FIFO 出队）的寄存器")
-        top.addWidget(self.side_chk)
+        top2.addWidget(self.side_chk)
 
         self.auto_chk = QCheckBox("自动刷新")
         self.auto_chk.toggled.connect(self._on_auto_toggled)
-        top.addWidget(self.auto_chk)
+        top2.addWidget(self.auto_chk)
 
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
         self.refresh_btn.clicked.connect(self.refresh_registers)
-        top.addWidget(self.refresh_btn)
-        lay.addLayout(top)
+        top2.addWidget(self.refresh_btn)
+        lay.addLayout(top2)
 
         # Split pane: peripheral selector | register/bitfield tree
         self.splitter = QSplitter(Qt.Horizontal)
@@ -193,11 +205,12 @@ class SvdPeripheralView(QWidget):
         self.splitter.setStretchFactor(1, 1)
         lay.addWidget(self.splitter, 1)
 
-        self.status_lbl = QLabel("提示：导入芯片 .svd 后选中外设即可查看与按位修改寄存器；读清零/FIFO 寄存器默认跳过自动轮询。")
+        self.status_lbl = QLabel("提示：可下拉切换本机芯片 .svd 或导入文件；读清零/FIFO 寄存器默认跳过自动轮询。")
         self.status_lbl.setObjectName("muted")
         lay.addWidget(self.status_lbl)
 
         self.apply_theme()
+        self.refresh_svd_choices()
         if isinstance(state, dict) and state:
             self.load_state(state)
         else:
@@ -208,6 +221,7 @@ class SvdPeripheralView(QWidget):
 
     def apply_theme(self) -> None:
         cfg = self._get_cfg()
+        self.setAttribute(Qt.WA_OpaquePaintEvent, int(cfg.get("bg_win_opacity", 100)) >= 100)
         self.periph_list.setStyleSheet(_panel_table_css(cfg, "QListWidget"))
         self.reg_tree.setStyleSheet(_panel_table_css(cfg, "QTreeWidget"))
         self.reg_tree.setFont(mono_font(9))
@@ -217,7 +231,91 @@ class SvdPeripheralView(QWidget):
     def cleanup(self) -> None:
         self._poll_timer.stop()
 
-    def prompt_load_svd(self) -> None:
+    def refresh_svd_choices(self, _scan_dirs=None) -> None:
+        """Populate SVD selector with built-in sample, recent/discovered local SVDs, and import entry."""
+        cfg = self._get_cfg()
+        recents = [str(x) for x in (cfg.get("recent_svds") or []) if isinstance(x, str)]
+        extras: list[str] = []
+        svd_dir = str(self._last_dir("svd") or "").strip()
+        if svd_dir and Path(svd_dir).is_dir():
+            extras.append(svd_dir)
+        if self._get_extra_dirs is not None:
+            for d in self._get_extra_dirs() or ():
+                if d:
+                    extras.append(str(d))
+        hint = str(self._get_device_hint() or "") if self._get_device_hint is not None else ""
+        found = discover_svd_files(
+            extra_dirs=extras,
+            device_hint=hint,
+            recent_paths=recents,
+            _scan_dirs=_scan_dirs,
+        )
+        known_norm = {os.path.normcase(p) for _, p in found}
+
+        self.svd_cb.blockSignals(True)
+        try:
+            self.svd_cb.clear()
+            self.svd_cb.addItem("内置示例 · STM32F407_Demo", ("mock", ""))
+            self.svd_cb.setItemData(0, "内置 STM32F4 示范外设表（配合 Mock 模式）", Qt.ToolTipRole)
+            if self.svd_path and Path(self.svd_path).is_file():
+                rp = str(Path(self.svd_path).resolve())
+                if os.path.normcase(rp) not in known_norm:
+                    idx = self.svd_cb.count()
+                    self.svd_cb.addItem(f"当前 · {Path(rp).name}", ("file", rp))
+                    self.svd_cb.setItemData(idx, rp, Qt.ToolTipRole)
+            for lbl, path_str in found:
+                idx = self.svd_cb.count()
+                self.svd_cb.addItem(lbl, ("file", path_str))
+                self.svd_cb.setItemData(idx, path_str, Qt.ToolTipRole)
+            b_idx = self.svd_cb.count()
+            self.svd_cb.addItem("📂 导入本地 .svd / .xml…", ("browse", ""))
+            self.svd_cb.setItemData(b_idx, "打开文件选择器浏览外部 CMSIS-SVD 文件", Qt.ToolTipRole)
+        finally:
+            self.svd_cb.blockSignals(False)
+        self._sync_svd_combo_selection()
+
+    def _sync_svd_combo_selection(self) -> None:
+        self.svd_cb.blockSignals(True)
+        try:
+            target_idx = 0
+            if not self.use_mock_svd and self.svd_path:
+                cur_norm = os.path.normcase(str(Path(self.svd_path).resolve()))
+                for i in range(self.svd_cb.count()):
+                    data = self.svd_cb.itemData(i)
+                    if isinstance(data, tuple) and data[0] == "file" and os.path.normcase(data[1]) == cur_norm:
+                        target_idx = i
+                        break
+            self.svd_cb.setCurrentIndex(target_idx)
+        finally:
+            self.svd_cb.blockSignals(False)
+
+    def _on_svd_picked(self, index: int) -> None:
+        data = self.svd_cb.itemData(index)
+        if not isinstance(data, tuple) or len(data) < 2:
+            return
+        kind, val = data[0], str(data[1])
+        if kind == "mock":
+            self.load_mock_svd()
+        elif kind == "file" and val:
+            self.load_svd_path(val)
+        elif kind == "browse":
+            if not self.prompt_load_svd():
+                self._sync_svd_combo_selection()
+
+    def _record_recent_svd(self, path: str) -> None:
+        try:
+            rp = str(Path(path).resolve())
+        except OSError:
+            rp = str(path)
+        cfg = self._get_cfg()
+        old = [str(x) for x in (cfg.get("recent_svds") or []) if isinstance(x, str)]
+        rp_norm = os.path.normcase(rp)
+        new_list = [rp] + [x for x in old if os.path.normcase(x) != rp_norm]
+        cfg["recent_svds"] = new_list[:12]
+        if self._on_cfg_save is not None:
+            self._on_cfg_save()
+
+    def prompt_load_svd(self) -> bool:
         path = ask_open_file(
             self,
             "选择 CMSIS-SVD 外设描述文件",
@@ -225,9 +323,10 @@ class SvdPeripheralView(QWidget):
             "SVD / XML (*.svd *.xml);;All (*)",
         )
         if not path:
-            return
+            return False
         self._remember_dir(path, "svd")
         self.load_svd_path(path)
+        return True
 
     def load_svd_path(self, path: str) -> None:
         try:
@@ -235,10 +334,15 @@ class SvdPeripheralView(QWidget):
         except Exception as exc:  # noqa: BLE001
             self._log(f"加载 SVD 失败: {exc}", "error")
             show_message_box(self, "warning", "加载 SVD 失败", str(exc))
+            self._sync_svd_combo_selection()
             return
-        self.svd_path = str(path)
+        self.svd_path = str(Path(path).resolve()) if Path(path).exists() else str(path)
         self.use_mock_svd = False
-        self.set_device(dev, label=f"{dev.name} ({Path(path).name}) · {len(dev.peripherals)} 外设")
+        self._record_recent_svd(self.svd_path)
+        reg_cnt = sum(len(p.registers) for p in dev.peripherals)
+        self.set_device(dev, label=f"{dev.name} · {len(dev.peripherals)} 外设 / {reg_cnt} 寄存器")
+        self.dev_lbl.setToolTip(self.svd_path)
+        self.refresh_svd_choices()
         self._log(f"已加载 SVD {dev.name}: {len(dev.peripherals)} 个外设", "ok")
 
     def load_mock_svd(self) -> None:
@@ -246,6 +350,8 @@ class SvdPeripheralView(QWidget):
         self.svd_path = ""
         self.use_mock_svd = True
         self.set_device(dev, label=f"{dev.name} [示例] · {len(dev.peripherals)} 外设")
+        self.dev_lbl.setToolTip("内置 Mock 示范外设表（RCC / GPIOA / TIM1 / USART1）")
+        self._sync_svd_combo_selection()
 
     def set_device(self, dev: SvdDevice, label: str | None = None) -> None:
         self.device = dev
@@ -696,63 +802,68 @@ class MemoryHexView(QWidget):
         lay.setContentsMargins(10, 8, 10, 10)
         lay.setSpacing(8)
 
-        # Navigation & format bar
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        top.addWidget(QLabel("地址"))
+        # Navigation & format bar (2 compact rows so half-screen windows never squish inputs)
+        top1 = QHBoxLayout()
+        top1.setSpacing(6)
+        top1.addWidget(QLabel("地址"))
         self.addr_edit = QLineEdit(f"0x{self.base_addr:08X}")
         self.addr_edit.setFont(mono_font(9, QFont.Bold))
-        self.addr_edit.setFixedWidth(124)
+        self.addr_edit.setMinimumWidth(112)
+        self.addr_edit.setMaximumWidth(128)
         self.addr_edit.setToolTip("输入十六进制或十进制起始地址（按 Enter 跳转并读取）")
         self.addr_edit.returnPressed.connect(self._on_addr_entered)
-        top.addWidget(self.addr_edit)
+        top1.addWidget(self.addr_edit)
 
         self.sym_cb = QComboBox()
-        self.sym_cb.setMinimumWidth(145)
+        self.sym_cb.setMinimumWidth(160)
         self.sym_cb.setToolTip("从当前符号表选择变量或指针目标地址快速跳转")
         self.sym_cb.activated.connect(self._on_symbol_picked)
-        top.addWidget(self.sym_cb)
+        top1.addWidget(self.sym_cb, 1)
 
         self.width_cb = QComboBox()
         self.width_cb.addItem("8-bit", 1)
         self.width_cb.addItem("16-bit", 2)
         self.width_cb.addItem("32-bit", 4)
         self.width_cb.currentIndexChanged.connect(self._on_format_changed)
-        top.addWidget(self.width_cb)
+        top1.addWidget(self.width_cb)
 
         self.size_cb = QComboBox()
         for bcnt, lbl in ((128, "128 B"), (256, "256 B"), (512, "512 B"), (1024, "1 KB"), (4096, "4 KB")):
             self.size_cb.addItem(lbl, bcnt)
         self.size_cb.setCurrentIndex(1)
         self.size_cb.currentIndexChanged.connect(self._on_format_changed)
-        top.addWidget(self.size_cb)
+        top1.addWidget(self.size_cb)
+        lay.addLayout(top1)
 
+        top2 = QHBoxLayout()
+        top2.setSpacing(6)
         self.prev_btn = QPushButton("◀ 上页")
         self.prev_btn.setCursor(Qt.PointingHandCursor)
         self.prev_btn.clicked.connect(lambda: self._step_page(-1))
-        top.addWidget(self.prev_btn)
+        top2.addWidget(self.prev_btn)
 
         self.next_btn = QPushButton("下页 ▶")
         self.next_btn.setCursor(Qt.PointingHandCursor)
         self.next_btn.clicked.connect(lambda: self._step_page(1))
-        top.addWidget(self.next_btn)
+        top2.addWidget(self.next_btn)
+
+        top2.addStretch(1)
 
         self.auto_chk = QCheckBox("自动刷新")
         self.auto_chk.toggled.connect(self._on_auto_toggled)
-        top.addWidget(self.auto_chk)
+        top2.addWidget(self.auto_chk)
 
         self.read_btn = QPushButton("读取")
         self.read_btn.setObjectName("primary")
         self.read_btn.setCursor(Qt.PointingHandCursor)
         self.read_btn.clicked.connect(self.refresh_memory)
-        top.addWidget(self.read_btn)
+        top2.addWidget(self.read_btn)
 
         self.export_btn = QPushButton("导出…")
         self.export_btn.setCursor(Qt.PointingHandCursor)
         self.export_btn.clicked.connect(self.export_snapshot)
-        top.addWidget(self.export_btn)
-        top.addStretch(1)
-        lay.addLayout(top)
+        top2.addWidget(self.export_btn)
+        lay.addLayout(top2)
 
         self.hex_table = QTableWidget()
         self.hex_table.setAlternatingRowColors(True)
@@ -778,6 +889,7 @@ class MemoryHexView(QWidget):
 
     def apply_theme(self) -> None:
         cfg = self._get_cfg()
+        self.setAttribute(Qt.WA_OpaquePaintEvent, int(cfg.get("bg_win_opacity", 100)) >= 100)
         self.hex_table.setStyleSheet(_panel_table_css(cfg, "QTableWidget"))
         self.hex_table.setFont(mono_font(9))
         self._render_table()

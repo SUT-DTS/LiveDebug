@@ -611,6 +611,9 @@ class LiveDebugMainWindow(QWidget):
                 log_fn=self._log,
                 on_jump_mem=self._jump_to_memory,
                 state=svd_state,
+                get_device_hint=lambda: self.device_name,
+                get_extra_dirs=lambda: [str(Path(self.elf_path).parent)] if self.elf_path else [],
+                on_cfg_save=lambda: save_config(self.cfg),
             )
         elif kind == "mem":
             mem_state = state if isinstance(state, dict) else {}
@@ -940,6 +943,8 @@ class LiveDebugMainWindow(QWidget):
         self.mock_mode = new_mock
         self._poll_val = self.poll_ms
         self._refresh_target_pill()
+        for sv in self._all_views(SvdPeripheralView):
+            sv.refresh_svd_choices()
 
         if not reset_watches:
             return

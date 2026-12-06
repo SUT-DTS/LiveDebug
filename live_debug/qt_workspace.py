@@ -88,16 +88,16 @@ class _SnapPreviewOverlay(QWidget):
             self.update()
             if parent is not None:
                 if old_geo is not None and not old_geo.isEmpty():
-                    parent.update(old_geo.adjusted(-4, -4, 4, 4))
-                parent.update(target.adjusted(-4, -4, 4, 4))
+                    parent.update(old_geo.adjusted(-6, -6, 6, 6))
+                parent.update(target.adjusted(-6, -6, 6, 6))
         else:
             if self.isVisible():
                 self.setVisible(False)
             if parent is not None and old_geo is not None and not old_geo.isEmpty():
-                parent.update(old_geo.adjusted(-4, -4, 4, 4))
+                parent.update(old_geo.adjusted(-6, -6, 6, 6))
         return True
 
-    def paintEvent(self, _event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:  # noqa: N802
         if self._preview_rect is None or self._preview_rect.isEmpty():
             return
         cfg = self._get_cfg()
@@ -107,6 +107,8 @@ class _SnapPreviewOverlay(QWidget):
         edge = QColor(accent)
         edge.setAlpha(210)
         p = QPainter(self)
+        if event is not None and not event.region().isEmpty():
+            p.setClipRegion(event.region())
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(3.0, 3.0, -3.0, -3.0)
         p.setBrush(fill)
@@ -422,7 +424,8 @@ class WorkspaceSubWindow(QFrame):
         border = hex_to_rgba(accent, 210 if self._active else 72) if self._active else cfg.get("border", "#3E4761")
         bw = "1.5px" if self._active else "1px"
         rad = "0px" if self.snap_zone == "full" else "12px"
-        self.setAttribute(Qt.WA_OpaquePaintEvent, bool(self.snap_zone == "full" and win_op >= 100))
+        # Shell frame has transparent title bar & grip margins; keep non-opaque so vacated overlays always erase cleanly.
+        self.setAttribute(Qt.WA_OpaquePaintEvent, False)
         self.setStyleSheet(
             f"QFrame#workspaceSubWin {{ background-color: {bg_css}; border: {bw} solid {border}; border-radius: {rad}; }}"
         )
@@ -506,6 +509,8 @@ class WorkspaceSubWindow(QFrame):
         ny = max(0, int(stage_pt.y() - self.title_bar.height() // 2))
         self.setGeometry(nx, ny, rw, rh)
         self.apply_theme()
+        self.stage._restack_overlays()
+        self.stage.update()
         self.stage.windows_changed.emit()
         return QPoint(nx, ny)
 
@@ -607,6 +612,8 @@ class WorkspaceStage(QWidget):
 
     def __init__(self, get_cfg: Callable[[], dict]) -> None:
         super().__init__()
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAutoFillBackground(False)
         self._get_cfg = get_cfg
         self.windows: list[WorkspaceSubWindow] = []
         self._z_order: list[str] = []

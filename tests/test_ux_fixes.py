@@ -431,6 +431,47 @@ class TestUxFixes(unittest.TestCase):
         finally:
             win.close()
 
+    def test_svd_hud_no_recursive_grab_and_detach_drag_clean(self) -> None:
+        from unittest.mock import patch
+        from PySide6.QtCore import QPoint, QRect, Qt
+
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            win.resize(1120, 720)
+            win.show()
+            self.qapp.processEvents()
+
+            self.assertTrue(win.stage.testAttribute(Qt.WA_OpaquePaintEvent))
+
+            # Spawn SVD (no .canvas) behind HUD while Wave1 is maximized then detached
+            sw_wave = win.stage.windows[0]
+            self.assertFalse(sw_wave.testAttribute(Qt.WA_OpaquePaintEvent))
+            sw_svd = win._spawn_component("svd", float_rect=QRect(6, 6, 480, 360))
+            win.stage.snap_window(sw_wave.win_id, "full")
+            self.qapp.processEvents()
+            self.assertFalse(sw_wave.testAttribute(Qt.WA_OpaquePaintEvent))
+            self.assertFalse(sw_svd.updatesEnabled())
+
+            # Same-TLW HUD repaint over stage+SVD must never trigger recursive stage.grab()
+            win.hud.raise_()
+            with patch.object(win.stage, "grab", wraps=win.stage.grab) as grab_spy:
+                sw_wave.detach_from_snap(win.stage.mapToGlobal(QPoint(320, 12)), 0.5)
+                win.hud.repaint()
+                self.qapp.processEvents()
+                self.assertEqual(grab_spy.call_count, 0)
+                self.assertTrue(sw_svd.updatesEnabled())
+
+            # Trigger top snap preview + drag across stage and verify zero trails after clearing
+            win.stage._on_window_drag_move(sw_wave, QPoint(320, 14))
+            self.qapp.processEvents()
+            win.stage._on_window_drag_move(sw_wave, QPoint(450, 280))
+            self.qapp.processEvents()
+            self.assertFalse(win.stage._snap_preview.isVisible())
+            self.assertFalse(win.stage._top_snap_bar.isVisible())
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

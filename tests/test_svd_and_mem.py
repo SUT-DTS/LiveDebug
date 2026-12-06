@@ -20,6 +20,7 @@ from live_debug.qt_mem_svd import MemoryHexView, SvdPeripheralView
 from live_debug.svd import (
     apply_field_write,
     build_mock_svd_device,
+    discover_svd_files,
     extract_field,
     format_field_value,
     load_svd_file,
@@ -207,6 +208,32 @@ class TestSvdParserAndCodec(unittest.TestCase):
         dr = next(r for r in usart1.registers if r.name == "DR")
         self.assertTrue(dr.has_read_side_effect)
 
+    def test_discover_svd_files_prioritizes_recent_and_device_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stub = root / "ARMv6M.svd"
+            stub.write_text("x\n", encoding="utf-8")  # <256B Ozone stub must be filtered
+            f407 = root / "STM32F407.svd"
+            f401 = root / "STM32F401.svd"
+            rec_dir = root / "rec"
+            rec_dir.mkdir()
+            custom = rec_dir / "CustomMCU.svd"
+            for f in (f407, f401, custom):
+                f.write_text(_CUSTOM_SVD_XML, encoding="utf-8")
+
+            res = discover_svd_files(
+                device_hint="STM32F407IG",
+                recent_paths=[str(custom)],
+                _scan_dirs=[root],
+            )
+            labels = [lbl for lbl, _ in res]
+            paths = [p for _, p in res]
+            self.assertNotIn(str(stub.resolve()), paths)
+            self.assertTrue(labels[0].startswith("最近 · CustomMCU.svd"))
+            self.assertTrue(labels[1].startswith("匹配 · STM32F407.svd"))
+            self.assertEqual(Path(paths[2]).name, "STM32F401.svd")
+            self.assertFalse(labels[2].startswith("匹配"))
+
 
 class TestSvdPeripheralViewWithMockBackend(unittest.TestCase):
     def setUp(self) -> None:
@@ -308,6 +335,48 @@ class TestSvdPeripheralViewWithMockBackend(unittest.TestCase):
         self.assertFalse(wo_reg.readable)
         self.assertIsNone(self.view.read_single_register(wo_reg))
         self.assertNotIn(wo_reg.addr, self.view._reg_values)
+
+    def test_svd_dropdown_pick_import_cancel_and_opaque_attr(self) -> None:
+        # Opaque flag set outside paintEvent based on bg_win_opacity
+        self.assertTrue(self.view.testAttribute(Qt.WA_OpaquePaintEvent))
+        self.cfg["bg_win_opacity"] = 80
+        self.view.apply_theme()
+        self.assertFalse(self.view.testAttribute(Qt.WA_OpaquePaintEvent))
+        self.cfg["bg_win_opacity"] = 100
+        self.view.apply_theme()
+        self.assertTrue(self.view.testAttribute(Qt.WA_OpaquePaintEvent))
+
+        ext_svd = Path(self.tmp.name) / "TestBoard.svd"
+        ext_svd.write_text(_CUSTOM_SVD_XML, encoding="utf-8")
+        self.view.refresh_svd_choices(_scan_dirs=[self.tmp.name])
+
+        self.assertEqual(self.view.svd_cb.itemData(0), ("mock", ""))
+        last_idx = self.view.svd_cb.count() - 1
+        self.assertEqual(self.view.svd_cb.itemData(last_idx), ("browse", ""))
+
+        # Selecting discovered file entry switches SVD & records recent_svds
+        file_idx = next(
+            i for i in range(self.view.svd_cb.count())
+            if isinstance(self.view.svd_cb.itemData(i), tuple)
+            and self.view.svd_cb.itemData(i)[0] == "file"
+            and Path(self.view.svd_cb.itemData(i)[1]).name == "TestBoard.svd"
+        )
+        self.view._on_svd_picked(file_idx)
+        self.assertFalse(self.view.use_mock_svd)
+        self.assertEqual(self.view.device.name, "TestMCU_SVD")
+        self.assertEqual(self.cfg.get("recent_svds", [])[0], str(ext_svd.resolve()))
+
+        # Canceling browse dialog reverts selection back to the loaded file
+        browse_idx = self.view.svd_cb.count() - 1
+        with patch("live_debug.qt_mem_svd.ask_open_file", return_value=""):
+            self.view._on_svd_picked(browse_idx)
+        cur_data = self.view.svd_cb.currentData()
+        self.assertEqual(cur_data[0], "file")
+
+        # Switching back to built-in Mock entry restores Demo SVD
+        self.view._on_svd_picked(0)
+        self.assertTrue(self.view.use_mock_svd)
+        self.assertEqual(self.view.device.name, "STM32F407_Demo")
 
 
 class TestMemoryHexView(unittest.TestCase):

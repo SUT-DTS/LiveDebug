@@ -281,7 +281,14 @@ def _fast_copy_canvas_backdrop(backdrop: QWidget, src: QRect, cfg: dict | None =
         if stage_inter.width() >= 2 and stage_inter.height() >= 2:
             stage_src = stage_inter.translated(-stage_geo.topLeft())
             st_pix = _fast_copy_canvas_backdrop(stage, stage_src, cfg=cfg)
-            if st_pix is None and stage.isVisible() and not getattr(stage, "_in_frosted_grab", False):
+            if (
+                st_pix is None
+                and stage.isVisible()
+                and not getattr(stage, "_in_frosted_grab", False)
+                and not stage.paintingActive()
+                and not backdrop.paintingActive()
+                and backdrop.window() is not stage.window()
+            ):
                 global _FROSTED_GRAB_DEPTH
                 setattr(stage, "_in_frosted_grab", True)
                 setattr(backdrop, "_in_frosted_grab", True)
@@ -346,23 +353,35 @@ def _fast_copy_canvas_backdrop(backdrop: QWidget, src: QRect, cfg: dict | None =
                         ).intersected(dpix.rect())
                         if dsrc.width() >= 1 and dsrc.height() >= 1:
                             op.drawPixmap(QPoint(inter.x() - src.x(), inter.y() - src.y()), dpix, dsrc)
+                    head_col = QColor(cfg.get("head_bg", "#191E2B" if is_d else "#D5DBE8")) if cfg else base_bg
+                    side_col = QColor(cfg.get("side_bg", "#191E2B" if is_d else "#D5DBE8")) if cfg else plot_fallback
+                    win_op = max(40, min(100, int(cfg.get("bg_win_opacity", 100)))) if cfg else 100
+                    if win_op < 100:
+                        av = max(40, int(round(win_op * 2.55)))
+                        head_col.setAlpha(av)
+                        side_col.setAlpha(av)
                     for sub in vis_wins:
                         if getattr(sub, "minimized", False) or not sub.isVisible():
                             continue
-                        sub_inter = src.intersected(sub.geometry())
+                        sub_geo = sub.geometry()
+                        sub_inter = src.intersected(sub_geo)
                         if sub_inter.width() < 2 or sub_inter.height() < 2:
                             continue
+                        title_h = sub.title_bar.height() if hasattr(sub, "title_bar") else 32
+                        op.fillRect(
+                            QRect(sub_inter.x() - src.x(), sub_inter.y() - src.y(), sub_inter.width(), sub_inter.height()),
+                            side_col,
+                        )
+                        tb_rect = QRect(sub_geo.x(), sub_geo.y(), sub_geo.width(), title_h + 4).intersected(sub_inter)
+                        if tb_rect.width() >= 1 and tb_rect.height() >= 1:
+                            op.fillRect(
+                                QRect(tb_rect.x() - src.x(), tb_rect.y() - src.y(), tb_rect.width(), tb_rect.height()),
+                                head_col,
+                            )
                         sc = getattr(sub.content, "canvas", None)
                         spix = getattr(sc, "_frame_pix", None) if sc is not None else None
                         if sc is None:
-                            op.end()
-                            return None
-                        drw = getattr(sub.content, "drawer", None)
-                        if drw is not None and drw.isVisible():
-                            dr_top_left = sub.content.mapTo(backdrop, drw.pos())
-                            if src.intersects(QRect(dr_top_left, drw.size())):
-                                op.end()
-                                return None
+                            continue
                         c_tl = sc.mapTo(backdrop, QPoint(0, 0))
                         c_inter = sub_inter.intersected(QRect(c_tl, sc.size()))
                         if c_inter.width() >= 2 and c_inter.height() >= 2:
@@ -371,26 +390,45 @@ def _fast_copy_canvas_backdrop(backdrop: QWidget, src: QRect, cfg: dict | None =
                                     QRect(c_inter.x() - src.x(), c_inter.y() - src.y(), c_inter.width(), c_inter.height()),
                                     plot_fallback,
                                 )
-                                continue
-                            cdpr = float(spix.devicePixelRatio()) or 1.0
-                            clocal = c_inter.translated(-c_tl)
-                            psrc = QRect(
-                                max(0, int(round(clocal.x() * cdpr))),
-                                max(0, int(round(clocal.y() * cdpr))),
-                                max(1, int(round(clocal.width() * cdpr))),
-                                max(1, int(round(clocal.height() * cdpr))),
-                            ).intersected(spix.rect())
-                            if psrc.width() >= 1 and psrc.height() >= 1:
-                                op.drawPixmap(QPoint(c_inter.x() - src.x(), c_inter.y() - src.y()), spix, psrc)
+                            else:
+                                cdpr = float(spix.devicePixelRatio()) or 1.0
+                                clocal = c_inter.translated(-c_tl)
+                                psrc = QRect(
+                                    max(0, int(round(clocal.x() * cdpr))),
+                                    max(0, int(round(clocal.y() * cdpr))),
+                                    max(1, int(round(clocal.width() * cdpr))),
+                                    max(1, int(round(clocal.height() * cdpr))),
+                                ).intersected(spix.rect())
+                                if psrc.width() >= 1 and psrc.height() >= 1:
+                                    op.drawPixmap(QPoint(c_inter.x() - src.x(), c_inter.y() - src.y()), spix, psrc)
+                        drw = getattr(sub.content, "drawer", None)
+                        if drw is not None and drw.isVisible():
+                            dr_tl = sub.content.mapTo(backdrop, drw.pos())
+                            dr_inter = sub_inter.intersected(QRect(dr_tl, drw.size()))
+                            if dr_inter.width() >= 1 and dr_inter.height() >= 1:
+                                op.fillRect(
+                                    QRect(dr_inter.x() - src.x(), dr_inter.y() - src.y(), dr_inter.width(), dr_inter.height()),
+                                    side_col,
+                                )
                     op.end()
                     return out
             return None
         c = getattr(cur, "canvas", None)
         if c is None or getattr(c, "_frame_pix", None) is None:
-            return None
+            fdpr = float(backdrop.devicePixelRatioF()) or 1.0
+            out = QPixmap(max(1, int(round(src.width() * fdpr))), max(1, int(round(src.height() * fdpr))))
+            out.setDevicePixelRatio(fdpr)
+            is_d = (cfg.get("theme", "dark") == "dark") if cfg else True
+            out.fill(QColor(cfg.get("side_bg", "#191E2B" if is_d else "#D5DBE8")) if cfg else QColor("#191E2B"))
+            return out
         drw = getattr(cur, "drawer", None)
         if drw is not None and drw.isVisible() and src.intersects(drw.geometry()):
-            return None
+            fdpr = float(backdrop.devicePixelRatioF()) or 1.0
+            out = QPixmap(max(1, int(round(src.width() * fdpr))), max(1, int(round(src.height() * fdpr))))
+            out.setDevicePixelRatio(fdpr)
+            is_d = (cfg.get("theme", "dark") == "dark") if cfg else True
+            out.fill(QColor(cfg.get("side_bg", "#191E2B" if is_d else "#D5DBE8")) if cfg else QColor("#191E2B"))
+            return out
         mapped_src = src.translated(-c.pos())
         canvas = c
         if cfg is not None:
@@ -620,7 +658,12 @@ def paint_frosted_glass(
                     blurred = cached[1]
                 else:
                     pix = _fast_copy_canvas_backdrop(backdrop, src, cfg=cfg)
-                    if pix is None:
+                    if (
+                        pix is None
+                        and widget.window() is not backdrop.window()
+                        and not backdrop.paintingActive()
+                        and not is_frosted_grab()
+                    ):
                         setattr(backdrop, "_in_frosted_grab", True)
                         setattr(widget, "_in_frosted_grab", True)
                         _FROSTED_GRAB_DEPTH += 1
@@ -630,20 +673,24 @@ def paint_frosted_glass(
                             _FROSTED_GRAB_DEPTH = max(0, _FROSTED_GRAB_DEPTH - 1)
                             setattr(widget, "_in_frosted_grab", False)
                             setattr(backdrop, "_in_frosted_grab", False)
-                    blurred = _frosted_blur_image(
-                        pix,
-                        passes=4 if popup else 2,
-                        div=9 if popup else 6,
+                    if pix is not None and not pix.isNull():
+                        blurred = _frosted_blur_image(
+                            pix,
+                            passes=4 if popup else 2,
+                            div=9 if popup else 6,
+                        )
+                        if use_cache:
+                            setattr(widget, "_frosted_cache_data", (cache_key, blurred))
+                    else:
+                        blurred = None
+                if blurred is not None:
+                    dst = QRectF(
+                        float(src.x() - tl.x()),
+                        float(src.y() - tl.y()),
+                        float(src.width()),
+                        float(src.height()),
                     )
-                    if use_cache:
-                        setattr(widget, "_frosted_cache_data", (cache_key, blurred))
-                dst = QRectF(
-                    float(src.x() - tl.x()),
-                    float(src.y() - tl.y()),
-                    float(src.width()),
-                    float(src.height()),
-                )
-                target_p.drawImage(dst, blurred)
+                    target_p.drawImage(dst, blurred)
 
         c0 = _blend_hex(tint_src, base_src, 0.22 if is_dark else 0.16)
         c1 = _blend_hex(tint_src, base_src, 0.58 if is_dark else 0.50)
@@ -838,7 +885,7 @@ def prepare_canvas_frame_pix(widget: QWidget, cfg: dict, pw: int, ph: int, dpr: 
     translucent = int(cfg.get("bg_win_opacity", 100)) < 100
     if widget.testAttribute(Qt.WA_OpaquePaintEvent) == translucent:
         widget.setAttribute(Qt.WA_OpaquePaintEvent, not translucent)
-        widget.update()
+        QTimer.singleShot(0, widget.update)
     f_key = (pw, ph, round(dpr, 2), translucent)
     fpix = getattr(widget, "_frame_pix", None)
     if fpix is None or getattr(widget, "_frame_key", None) != f_key:
