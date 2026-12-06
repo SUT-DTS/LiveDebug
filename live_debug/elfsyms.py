@@ -16,15 +16,18 @@ class Symbol:
 
 @dataclass
 class TypeNode:
-    """A parsed C type node (base / array / struct / union / pointer)."""
+    """A parsed C type node (base / array / struct / union / ptr / enum)."""
 
-    kind: str  # "base" | "array" | "struct" | "union" | "ptr"
+    kind: str  # "base" | "array" | "struct" | "union" | "ptr" | "enum"
     name: str
     size: int = 0
-    dtype: str = ""  # base dtype token for kind == "base"
+    dtype: str = ""  # base dtype token for kind in ("base", "enum", "ptr")
     count: int = 1  # array element count
-    elem: "TypeNode | None" = None  # array element type
+    elem: "TypeNode | None" = None  # element/pointee type for "array" or "ptr"
     members: list = field(default_factory=list)  # [(name, byte_offset, TypeNode)] for struct/union
+    enum_map: dict[int, str] = field(default_factory=dict)  # {int_val: enumerator_name}
+    bit_offset: int | None = None  # LSB offset inside storage unit when bit_size > 0
+    bit_size: int = 0  # bitfield width in bits (0 when non-bitfield)
 
 
 _SYM_TYPE_NAMES = {
@@ -199,30 +202,120 @@ def _get_ref(die, dwarf, cu, attr="DW_AT_type"):
             return None
 
 
-def _member_offset(die) -> int:
+def _member_location_bits(die) -> tuple[int, int | None, int, int]:
+    """Return ``(byte_offset, lsb_bit_offset, bit_size, attr_byte_size)`` for DW_TAG_member."""
+    bs_attr = die.attributes.get("DW_AT_byte_size")
+    attr_byte_size = int(bs_attr.value) if bs_attr is not None else 0
+
+    bsize_attr = die.attributes.get("DW_AT_bit_size")
+    bit_size = int(bsize_attr.value) if bsize_attr is not None else 0
+
+    dbit_attr = die.attributes.get("DW_AT_data_bit_offset")
     loc = die.attributes.get("DW_AT_data_member_location")
+    byte_off = 0
     if loc is not None:
         v = loc.value
         if isinstance(v, int):
-            return v
-        if isinstance(v, bytes) and len(v) >= 2 and v[0] == 0x23:  # DW_OP_plus_uconst
+            byte_off = v
+        elif isinstance(v, bytes) and len(v) >= 2 and v[0] == 0x23:  # DW_OP_plus_uconst
             try:
-                return _read_uleb(v, 1)[0]
+                byte_off = _read_uleb(v, 1)[0]
             except Exception:  # noqa: BLE001
-                pass
-        return 0
-    bit = die.attributes.get("DW_AT_data_bit_offset")
-    if bit is not None:
+                byte_off = 0
+
+    if bit_size > 0:
+        if dbit_attr is not None:
+            abs_bit = int(dbit_attr.value)
+            # Align bitfield read/write to natural container byte boundary when byte_size known
+            csize = attr_byte_size if attr_byte_size in (1, 2, 4, 8) else 4
+            c_bits = csize * 8
+            byte_off = (abs_bit // c_bits) * csize
+            lsb_bit = abs_bit % c_bits
+            return byte_off, lsb_bit, bit_size, attr_byte_size
+        boff_attr = die.attributes.get("DW_AT_bit_offset")
+        if boff_attr is not None:
+            # DWARF 2/3 bit_offset counts from MSB of container (on little-endian ARM)
+            csize = attr_byte_size if attr_byte_size in (1, 2, 4, 8) else 4
+            msb_off = int(boff_attr.value)
+            lsb_bit = csize * 8 - msb_off - bit_size
+            return byte_off, max(0, lsb_bit), bit_size, attr_byte_size
+        return byte_off, 0, bit_size, attr_byte_size
+
+    if dbit_attr is not None:
         try:
-            return int(bit.value) // 8
+            byte_off = int(dbit_attr.value) // 8
         except Exception:  # noqa: BLE001
-            return 0
-    return 0
+            byte_off = 0
+    return byte_off, None, 0, attr_byte_size
 
 
-def _parse_type(die, dwarf, cu, depth: int = 0) -> TypeNode | None:
-    if depth > 24:
+def _enum_dtype_for(size: int, signed: bool) -> str:
+    sz = size if size in (1, 2, 4, 8) else 4
+    prefix = "i" if signed else "u"
+    return f"{prefix}{sz * 8}"
+
+
+def _parse_enum_type(die, dwarf, cu, name: str, size: int) -> TypeNode:
+    """Parse DW_TAG_enumeration_type and its DW_TAG_enumerator children."""
+    sz = size or 4
+    base_ref = _get_ref(die, dwarf, cu)
+    signed = False
+    has_sign_hint = False
+    if base_ref is not None and base_ref.tag == "DW_TAG_base_type":
+        bname = _attr_name(base_ref).strip()
+        bd, bsz = _BASE_MAP.get(bname, ("", 0))
+        if bsz in (1, 2, 4, 8):
+            sz = size or bsz
+        if bd:
+            signed = bd.startswith("i")
+            has_sign_hint = True
+        enc_attr = base_ref.attributes.get("DW_AT_encoding")
+        if enc_attr is not None and int(enc_attr.value) in (5, 6):  # DW_ATE_signed / signed_char
+            signed = True
+            has_sign_hint = True
+
+    raw_items: list[tuple[int, str]] = []
+    for child in die.iter_children():
+        if child.tag != "DW_TAG_enumerator":
+            continue
+        ename = _attr_name(child)
+        cval = child.attributes.get("DW_AT_const_value")
+        if not ename or cval is None:
+            continue
+        try:
+            val = int(cval.value)
+        except (TypeError, ValueError):
+            continue
+        if val < 0:
+            signed = True
+            has_sign_hint = True
+        raw_items.append((val, ename))
+
+    if not has_sign_hint:
+        # GCC/C enums default to unsigned u32/u8 unless negative enumerators exist,
+        # keep signed i32 only when explicit negative or signed base detected.
+        signed = False
+
+    bits = sz * 8
+    enum_map: dict[int, str] = {}
+    for val, ename in raw_items:
+        if signed and val >= (1 << (bits - 1)):
+            val -= 1 << bits
+        enum_map.setdefault(val, ename)
+
+    dtype = _enum_dtype_for(sz, signed)
+    return TypeNode("enum", name or "enum", sz, dtype=dtype, enum_map=enum_map)
+
+
+def _parse_type(die, dwarf, cu, depth: int = 0, memo: dict | None = None) -> TypeNode | None:
+    if depth > 24 or die is None:
         return None
+    if memo is None:
+        memo = {}
+    mkey = (getattr(cu, "cu_offset", 0), getattr(die, "offset", id(die)))
+    if mkey in memo:
+        return memo[mkey]
+
     tag = die.tag
     name = _attr_name(die)
 
@@ -230,8 +323,9 @@ def _parse_type(die, dwarf, cu, depth: int = 0) -> TypeNode | None:
                "DW_TAG_restrict_type", "DW_TAG_atomic_type"):
         ref = _get_ref(die, dwarf, cu)
         if ref is not None and ref.offset != die.offset:
-            node = _parse_type(ref, dwarf, cu, depth + 1)
+            node = _parse_type(ref, dwarf, cu, depth + 1, memo=memo)
             if node is not None:
+                memo[mkey] = node
                 return node
         return None
 
@@ -239,18 +333,36 @@ def _parse_type(die, dwarf, cu, depth: int = 0) -> TypeNode | None:
     size = int(size_attr.value) if size_attr is not None else 0
 
     if tag == "DW_TAG_pointer_type":
-        return TypeNode("ptr", name or "ptr", size or 4)
+        psize = size or 4
+        pdtype = "u64" if psize == 8 else "u32"
+        pnode = TypeNode("ptr", name or "void*", psize, dtype=pdtype)
+        memo[mkey] = pnode
+        ref = _get_ref(die, dwarf, cu)
+        if ref is not None and ref.offset != die.offset:
+            elem = _parse_type(ref, dwarf, cu, depth + 1, memo=memo)
+            if elem is not None:
+                pnode.elem = elem
+                if not name:
+                    pnode.name = f"{elem.name}*"
+        return pnode
+
+    if tag == "DW_TAG_enumeration_type":
+        enode = _parse_enum_type(die, dwarf, cu, name, size)
+        memo[mkey] = enode
+        return enode
 
     if tag == "DW_TAG_base_type":
         nm = name.strip()
         dtype, sz = _BASE_MAP.get(nm, ("u8", size or 1))
         if nm.startswith("enum"):
             dtype, sz = ("i32", size or 4)
-        return TypeNode("base", nm, size or sz, dtype=dtype)
+        node = TypeNode("base", nm, size or sz, dtype=dtype)
+        memo[mkey] = node
+        return node
 
     if tag == "DW_TAG_array_type":
         elem_ref = _get_ref(die, dwarf, cu)
-        elem = _parse_type(elem_ref, dwarf, cu, depth + 1) if elem_ref is not None else None
+        elem = _parse_type(elem_ref, dwarf, cu, depth + 1, memo=memo) if elem_ref is not None else None
         count = 1
         for child in die.iter_children():
             if child.tag != "DW_TAG_subrange_type":
@@ -272,11 +384,17 @@ def _parse_type(die, dwarf, cu, depth: int = 0) -> TypeNode | None:
         if elem is not None and elem.size > 0 and total and total // elem.size > count:
             count = total // elem.size
         ename = (elem.name if elem is not None else "?") + f"[{count}]"
-        return TypeNode("array", ename, total, elem=elem, count=count)
+        node = TypeNode("array", ename, total, elem=elem, count=count)
+        memo[mkey] = node
+        return node
 
     if tag in ("DW_TAG_structure_type", "DW_TAG_class_type", "DW_TAG_union_type"):
         if die.attributes.get("DW_AT_declaration"):
             return None
+        kind = "union" if tag == "DW_TAG_union_type" else "struct"
+        snode = TypeNode(kind, name or f"{kind}", size)
+        # Pre-register before parsing members so self-referential pointers (Node *next) terminate cleanly.
+        memo[mkey] = snode
         members: list = []
         for child in die.iter_children():
             if child.tag != "DW_TAG_member":
@@ -285,13 +403,26 @@ def _parse_type(die, dwarf, cu, depth: int = 0) -> TypeNode | None:
             if not mname:
                 continue
             mtype_ref = _get_ref(child, dwarf, cu)
-            mtype = _parse_type(mtype_ref, dwarf, cu, depth + 1) if mtype_ref is not None else None
+            mtype = _parse_type(mtype_ref, dwarf, cu, depth + 1, memo=memo) if mtype_ref is not None else None
             if mtype is None:
                 continue
-            off = _member_offset(child)
+            off, lsb_bit, bit_size, attr_bs = _member_location_bits(child)
+            if bit_size > 0:
+                csize = attr_bs if attr_bs in (1, 2, 4, 8) else (mtype.size if mtype.size in (1, 2, 4, 8) else 4)
+                signed = mtype.dtype.startswith("i")
+                cdtype = _enum_dtype_for(csize, signed)
+                mtype = TypeNode(
+                    kind=mtype.kind if mtype.kind in ("base", "enum") else "base",
+                    name=f"{mtype.name}:{bit_size}",
+                    size=csize,
+                    dtype=cdtype,
+                    enum_map=dict(mtype.enum_map),
+                    bit_offset=lsb_bit,
+                    bit_size=bit_size,
+                )
             members.append((mname, off, mtype))
-        kind = "union" if tag == "DW_TAG_union_type" else "struct"
-        return TypeNode(kind, name or f"{kind}", size, members=members)
+        snode.members = members
+        return snode
 
     return None
 
@@ -305,6 +436,7 @@ def load_dwarf_types(elf_path: str | Path) -> dict[str, TypeNode]:
 
     elf_path = Path(elf_path)
     result: dict[str, TypeNode] = {}
+    memo: dict = {}
     try:
         with open(elf_path, "rb") as fh:
             elf = ELFFile(fh)
@@ -321,7 +453,7 @@ def load_dwarf_types(elf_path: str | Path) -> dict[str, TypeNode]:
                     ref = _get_ref(die, dwarf, cu)
                     if ref is None:
                         continue
-                    node = _parse_type(ref, dwarf, cu)
+                    node = _parse_type(ref, dwarf, cu, memo=memo)
                     if node is not None and node.size > 0:
                         result[vname] = node
     except Exception:  # noqa: BLE001

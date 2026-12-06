@@ -6,6 +6,7 @@ import ctypes
 import math
 import os
 import random
+import re
 import string
 import struct
 import sys
@@ -299,6 +300,36 @@ _SIZES = {
 }
 
 
+_UNSIGNED_DTYPE = {
+    "u8": "u8", "i8": "u8",
+    "u16": "u16", "i16": "u16",
+    "u32": "u32", "i32": "u32",
+    "u64": "u64", "i64": "u64",
+}
+_DTYPE_BITS = {"u8": 8, "i8": 8, "u16": 16, "i16": 16, "u32": 32, "i32": 32, "u64": 64, "i64": 64}
+_DTYPE_RANGE = {
+    "u8": (0, 0xFF),
+    "i8": (-0x80, 0x7F),
+    "u16": (0, 0xFFFF),
+    "i16": (-0x8000, 0x7FFF),
+    "u32": (0, 0xFFFF_FFFF),
+    "i32": (-0x8000_0000, 0x7FFF_FFFF),
+    "u64": (0, 0xFFFF_FFFF_FFFF_FFFF),
+    "i64": (-0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF),
+}
+
+DISPLAY_FORMATS: tuple[tuple[str, str], ...] = (
+    ("auto", "自动 (默认)"),
+    ("dec", "十进制 (Dec)"),
+    ("hex", "十六进制 (Hex)"),
+    ("bin", "二进制 (Bin)"),
+    ("ascii", "ASCII 字符"),
+    ("q15", "定点数 Q15 (÷2¹⁵)"),
+    ("q24", "定点数 Q24 (÷2²⁴)"),
+    ("q31", "定点数 Q31 (÷2³¹)"),
+)
+
+
 @dataclass
 class Var:
     name: str
@@ -307,7 +338,18 @@ class Var:
     dtype: str = "f32"
     count: int = 1
     is_struct: bool = False
-    layout: object | None = None  # TypeNode for expandable array/struct
+    layout: object | None = None  # TypeNode for expandable array/struct/ptr/enum
+    is_ptr: bool = False
+    ptr_root: int = 0
+    deref_offsets: tuple[int, ...] = ()
+    bit_offset: int | None = None
+    bit_size: int = 0
+    enum_map: dict[int, str] | None = None
+    fmt: str = "auto"
+
+    @property
+    def is_dynamic_ptr(self) -> bool:
+        return bool(self.deref_offsets)
 
     @property
     def elem_size(self) -> int:
@@ -317,7 +359,60 @@ class Var:
     def total_bytes(self) -> int:
         if self.is_struct or self.dtype not in _SIZES:
             return self.size
+        if self.bit_size > 0:
+            return self.elem_size
         return self.elem_size * self.count
+
+
+def q_format_bits(fmt: str | None) -> int | None:
+    """Parse 'q15', 'Q24', 'q31' etc. into integer fractional bit count, else None."""
+    s = (fmt or "").strip().lower()
+    m = re.fullmatch(r"q(\d{1,2})", s)
+    if not m:
+        return None
+    bits = int(m.group(1))
+    return bits if 1 <= bits <= 62 else None
+
+
+def var_display_scale(var: Var, fmt_override: str | None = None) -> float:
+    """Return Y-axis scaling multiplier (1.0 normally, 2^-N for Q-format integer Vars)."""
+    qb = q_format_bits(fmt_override if fmt_override is not None else var.fmt)
+    if qb is not None and var.dtype in _DTYPE_BITS:
+        return float(2.0 ** (-qb))
+    return 1.0
+
+
+def is_valid_pointer_addr(addr: int) -> bool:
+    """Return True when pointer address targets valid non-null Flash/RAM (never peripherals)."""
+    return (0x0000_0100 <= addr < 0x4000_0000) or (0x6000_0000 <= addr < 0xA000_0000)
+
+
+def resolve_pointer_var_addr(
+    var: Var,
+    read_ptr_fn,
+    ptr_cache: dict[int, int] | None = None,
+    ptr_size: int = 4,
+) -> int | None:
+    """Chase pointer chain ``ptr_root -> deref_offsets`` safely, returning live target address or None."""
+    if not var.deref_offsets:
+        return var.addr
+    cur = int(var.ptr_root)
+    fmt = "<Q" if ptr_size == 8 else "<I"
+    for off in var.deref_offsets:
+        if not is_valid_pointer_addr(cur):
+            return None
+        target = ptr_cache.get(cur) if ptr_cache is not None else None
+        if target is None:
+            raw = read_ptr_fn(cur, ptr_size)
+            if not raw or len(raw) < ptr_size:
+                return None
+            target = struct.unpack(fmt, raw[:ptr_size])[0]
+            if ptr_cache is not None:
+                ptr_cache[cur] = target
+        if not is_valid_pointer_addr(target):
+            return None
+        cur = target + int(off)
+    return cur if is_valid_pointer_addr(cur) else None
 
 
 def pack_value(var: Var, values) -> bytes:
@@ -329,11 +424,39 @@ def pack_value(var: Var, values) -> bytes:
 
 
 def unpack_value(var: Var, data: bytes) -> list:
+    if var.bit_size > 0:
+        if len(data) < var.elem_size:
+            return []
+        u_dtype = _UNSIGNED_DTYPE.get(var.dtype, "u32")
+        raw_u = struct.unpack("<" + _FMT[u_dtype], data[: var.elem_size])[0]
+        shift = int(var.bit_offset or 0)
+        mask = (1 << var.bit_size) - 1
+        val = (raw_u >> shift) & mask
+        if var.dtype.startswith("i") and (val & (1 << (var.bit_size - 1))):
+            val -= 1 << var.bit_size
+        return [val]
     n = min(len(data) // var.elem_size, var.count)
     if n == 0:
         return []
     fmt = "<" + _FMT[var.dtype] * n
     return list(struct.unpack(fmt, data[: n * var.elem_size]))
+
+
+def apply_bitfield_write(backend, target_addr: int, var: Var, value: int) -> bytes:
+    """Read-modify-write a bitfield inside its container word without clobbering adjacent bits."""
+    c_size = var.elem_size
+    u_dtype = _UNSIGNED_DTYPE.get(var.dtype, "u32")
+    u_fmt = "<" + _FMT[u_dtype]
+    cur_raw = backend.read(target_addr, c_size)
+    if len(cur_raw) < c_size:
+        raise ValueError("读取位域所在存储单元失败")
+    cur_u = struct.unpack(u_fmt, cur_raw[:c_size])[0]
+    shift = int(var.bit_offset or 0)
+    val_mask = (1 << var.bit_size) - 1
+    new_u = (cur_u & ~(val_mask << shift)) | ((int(value) & val_mask) << shift)
+    out_bytes = struct.pack(u_fmt, new_u)
+    backend.write(target_addr, out_bytes)
+    return out_bytes
 
 
 def format_values(values, compact: bool = False, float_sig: int = 7) -> str:
@@ -347,6 +470,194 @@ def format_values(values, compact: bool = False, float_sig: int = 7) -> str:
         # 监视表紧凑预览：前 3 个分量 + …（历史数据窗口/CSV 仍为全量）
         return "[" + ", ".join(fmt(v) for v in values[:3]) + ", …]"
     return "[" + ", ".join(fmt(v) for v in values) + "]"
+
+
+def format_var_values(
+    var: Var,
+    values,
+    raw: bytes = b"",
+    fmt_override: str | None = None,
+    compact: bool = False,
+    float_sig: int = 7,
+) -> str:
+    """Format values according to Var metadata (pointer/enum/bitfield) and user display format."""
+    if not values and not raw:
+        return ""
+    mode = (fmt_override or var.fmt or "auto").strip().lower()
+    if mode == "auto":
+        if var.is_ptr:
+            mode = "hex"
+        elif var.enum_map and values:
+            def _fe(v) -> str:
+                iv = int(v)
+                ename = var.enum_map.get(iv) if var.enum_map else None
+                return f"{ename} ({iv})" if ename else str(iv)
+            if len(values) == 1:
+                return _fe(values[0])
+            shown = values[:3] if compact and len(values) > 3 else values
+            suf = ", …]" if compact and len(values) > 3 else "]"
+            return "[" + ", ".join(_fe(v) for v in shown) + suf
+
+    if mode == "ascii":
+        blob = raw
+        if not blob and values and var.dtype in _FMT:
+            try:
+                blob = pack_value(var, values)
+            except Exception:  # noqa: BLE001
+                blob = b""
+        chars = []
+        for b in blob:
+            if b == 0:
+                break
+            chars.append(chr(b) if 0x20 <= b <= 0x7E else ".")
+        txt = "".join(chars)
+        return f'"{txt}"'
+
+    qb = q_format_bits(mode)
+    if qb is not None and values and var.dtype in _DTYPE_BITS:
+        scale = 2.0 ** (-qb)
+        scaled = [float(v) * scale for v in values]
+        return format_values(scaled, compact=compact, float_sig=max(float_sig, 7))
+
+    if mode == "hex" and values:
+        if var.is_ptr and len(values) == 1 and int(values[0]) == 0:
+            return "NULL"
+        bits = var.bit_size if var.bit_size > 0 else _DTYPE_BITS.get(var.dtype, var.elem_size * 8)
+        hex_w = max(2, (bits + 3) // 4)
+        mask = (1 << bits) - 1
+        out_items = []
+        for idx, v in enumerate(values[:3] if compact and len(values) > 3 else values):
+            if isinstance(v, float) and var.dtype in ("f32", "f64"):
+                chunk = raw[idx * var.elem_size : (idx + 1) * var.elem_size]
+                if len(chunk) == var.elem_size:
+                    u = struct.unpack("<" + _FMT["u32" if var.elem_size == 4 else "u64"], chunk)[0]
+                    out_items.append(f"0x{u:0{var.elem_size * 2}X}")
+                else:
+                    out_items.append(str(v))
+            else:
+                out_items.append(f"0x{(int(v) & mask):0{hex_w}X}")
+        if len(out_items) == 1 and len(values) == 1:
+            return out_items[0]
+        suf = ", …]" if compact and len(values) > 3 else "]"
+        return "[" + ", ".join(out_items) + suf
+
+    if mode == "bin" and values:
+        bits = var.bit_size if var.bit_size > 0 else _DTYPE_BITS.get(var.dtype, var.elem_size * 8)
+        mask = (1 << bits) - 1
+        out_items = []
+        for idx, v in enumerate(values[:3] if compact and len(values) > 3 else values):
+            if isinstance(v, float) and var.dtype in ("f32", "f64"):
+                chunk = raw[idx * var.elem_size : (idx + 1) * var.elem_size]
+                if len(chunk) == var.elem_size:
+                    u = struct.unpack("<" + _FMT["u32" if var.elem_size == 4 else "u64"], chunk)[0]
+                    out_items.append(f"0b{u:0{var.elem_size * 8}b}")
+                else:
+                    out_items.append(str(v))
+            else:
+                bstr = f"{(int(v) & mask):0{bits}b}"
+                if bits >= 8 and not compact:
+                    bstr = "_".join(bstr[i : i + 4] for i in range(0, len(bstr), 4))
+                out_items.append(f"0b{bstr}")
+        if len(out_items) == 1 and len(values) == 1:
+            return out_items[0]
+        suf = ", …]" if compact and len(values) > 3 else "]"
+        return "[" + ", ".join(out_items) + suf
+
+    return format_values(values, compact=compact, float_sig=float_sig)
+
+
+def _to_signed_dtype_int(val: int, dtype: str, bit_size: int = 0) -> int:
+    bits = bit_size if bit_size > 0 else _DTYPE_BITS.get(dtype, 32)
+    mask = (1 << bits) - 1
+    u = val & mask
+    if dtype.startswith("i") and (u & (1 << (bits - 1))):
+        return u - (1 << bits)
+    return u
+
+
+def parse_formatted_value(var: Var, text: str, fmt_override: str | None = None) -> list:
+    """Parse user-entered scalar/vector text (supports Dec, 0xHex, 0bBin, Enum names, ASCII, Q-format)."""
+    raw_txt = (text or "").strip()
+    if not raw_txt:
+        raise ValueError("请输入有效数值")
+    mode = (fmt_override or var.fmt or "auto").strip().lower()
+
+    if mode == "ascii" or (
+        (raw_txt.startswith('"') and raw_txt.endswith('"'))
+        or (raw_txt.startswith("'") and raw_txt.endswith("'"))
+    ):
+        inner = raw_txt[1:-1] if len(raw_txt) >= 2 and raw_txt[0] == raw_txt[-1] and raw_txt[0] in ("'", '"') else raw_txt
+        b = inner.encode("utf-8", errors="replace")
+        if var.dtype == "u8" and var.count > 1:
+            out = list(b[: var.count])
+            out.extend([0] * (var.count - len(out)))
+            return out
+        sz = var.elem_size
+        b_pad = b[:sz].ljust(sz, b"\x00")
+        return [struct.unpack("<" + _FMT[var.dtype], b_pad)[0]]
+
+    # Support enum display strings like "STATE_RUN (2)" or bare "STATE_RUN"
+    if var.enum_map:
+        rev = {name: val for val, name in var.enum_map.items()}
+        m_ep = re.fullmatch(r"([A-Za-z_]\w*)\s*\(\s*([-+]?\d+)\s*\)", raw_txt)
+        if m_ep and m_ep.group(1) in rev:
+            return [rev[m_ep.group(1)]]
+        if raw_txt in rev:
+            return [rev[raw_txt]]
+
+    parts = [p.strip() for p in raw_txt.strip("[]").replace(",", " ").split() if p.strip()]
+    if var.count > 1 and len(parts) != var.count:
+        raise ValueError(f"需 {var.count} 个值")
+    if var.count == 1 and len(parts) != 1:
+        raise ValueError("需 1 个值")
+
+    qb = q_format_bits(mode)
+    is_int = var.dtype in _DTYPE_BITS
+    out: list = []
+    for tok in parts:
+        clean = tok.replace("_", "")
+        low = clean.lower()
+        if low == "null" and var.is_ptr:
+            out.append(0)
+            continue
+        if low.startswith(("0x", "-0x", "+0x")):
+            iv = int(clean, 16)
+            if is_int:
+                iv = _to_signed_dtype_int(iv, var.dtype, var.bit_size)
+            elif var.dtype in ("f32", "f64"):
+                sz = 4 if var.dtype == "f32" else 8
+                packed = struct.pack("<" + ("I" if sz == 4 else "Q"), iv & ((1 << (sz * 8)) - 1))
+                out.append(struct.unpack("<" + _FMT[var.dtype], packed)[0])
+                continue
+            out.append(iv)
+            continue
+        if low.startswith(("0b", "-0b", "+0b")):
+            iv = int(clean, 2)
+            if is_int:
+                iv = _to_signed_dtype_int(iv, var.dtype, var.bit_size)
+            out.append(iv)
+            continue
+        if qb is not None and is_int:
+            iv = int(round(float(clean) * (1 << qb)))
+            if var.bit_size > 0:
+                if var.dtype.startswith("i"):
+                    lo = -(1 << (var.bit_size - 1))
+                    hi = (1 << (var.bit_size - 1)) - 1
+                else:
+                    lo, hi = 0, (1 << var.bit_size) - 1
+            else:
+                lo, hi = _DTYPE_RANGE[var.dtype]
+            out.append(max(lo, min(hi, iv)))
+            continue
+        if is_int:
+            if var.enum_map and tok in {name: val for val, name in var.enum_map.items()}:
+                out.append({name: val for val, name in var.enum_map.items()}[tok])
+            else:
+                iv = int(round(float(clean)))
+                out.append(iv)
+        else:
+            out.append(float(clean))
+    return out
 
 
 @dataclass
@@ -535,6 +846,31 @@ class MockBackend:
         self.write(var.addr + 16, pack_value(Var("_", var.addr + 16, 1, "u8", 1), [2]))
         self.write(var.addr + 20, pack_value(Var("_", var.addr + 20, 4, "f32", 3), [0.3, -0.2, 0.4]))
 
+        # Pointer chasing / Enum / Bitfield / Q15 offline demo symbols
+        ptr_node = TypeNode("ptr", "demo_pid*", 4, dtype="u32", elem=pid)
+        pvar = Var("demo_ptr", 0x2000_0800, 4, "u32", 1, is_ptr=True, layout=ptr_node)
+        self._vars[pvar.name] = pvar
+        self._mem[pvar.addr] = bytearray(pack_value(pvar, [var.addr]))
+
+        enum_map = {0: "STATE_IDLE", 1: "STATE_ARMED", 2: "STATE_RUN", 3: "STATE_FAULT"}
+        enode = TypeNode("enum", "MotorState_e", 1, dtype="u8", enum_map=enum_map)
+        svar = Var("demo_state", 0x2000_0840, 1, "u8", 1, layout=enode, enum_map=enum_map)
+        self._vars[svar.name] = svar
+        self._mem[svar.addr] = bytearray(pack_value(svar, [2]))
+
+        bf_en = TypeNode("base", "u32:1", 4, dtype="u32", bit_offset=0, bit_size=1)
+        bf_mode = TypeNode("enum", "MotorState_e:3", 4, dtype="u32", enum_map=enum_map, bit_offset=1, bit_size=3)
+        bf_trim = TypeNode("base", "i32:4", 4, dtype="i32", bit_offset=4, bit_size=4)
+        fnode = TypeNode("struct", "DemoFlags", 4, members=[("enable", 0, bf_en), ("mode", 0, bf_mode), ("trim", 0, bf_trim)])
+        fvar = Var("demo_flags", 0x2000_0880, 4, "u8", 4, is_struct=True, layout=fnode)
+        self._vars[fvar.name] = fvar
+        # enable=1, mode=2 (STATE_RUN << 1 = 4), trim=-3 ((0xD) << 4 = 0xD0) -> 0xD5
+        self._mem[fvar.addr] = bytearray(struct.pack("<I", 0xD5))
+
+        qvar = Var("demo_q15", 0x2000_08C0, 2, "i16", 1, fmt="q15")
+        self._vars[qvar.name] = qvar
+        self._mem[qvar.addr] = bytearray(pack_value(qvar, [16384]))
+
     def add_symbol(self, name: str, addr: int, dtype: str, count: int) -> None:
         var = Var(name, addr, count * _SIZES[dtype], dtype, count)
         self._vars[name] = var
@@ -630,6 +966,10 @@ class MockBackend:
         if counter is not None:
             struct.pack_into("<I", self._mem[counter.addr], 0, int(t * 100) % (2**32 - 1))
 
+        qv = self._vars.get("demo_q15")
+        if qv is not None:
+            struct.pack_into("<h", self._mem[qv.addr], 0, int(round(16384.0 * math.sin(2.0 * math.pi * 1.5 * t))))
+
         # Multi-frequency sines, multi-tone superpositions & classic test waveforms
         tau = 2.0 * math.pi
         ph10 = (t * 10.0) % 1.0
@@ -683,10 +1023,15 @@ class MockBackend:
 
     def write(self, addr: int, data: bytes) -> None:
         buf = self._mem.get(addr)
-        if buf is None:
-            buf = bytearray(len(data))
-            self._mem[addr] = buf
-        buf[: len(data)] = data
+        if buf is not None and len(buf) >= len(data):
+            buf[: len(data)] = data
+            return
+        for a, b in self._mem.items():
+            if a <= addr and addr + len(data) <= a + len(b):
+                off = addr - a
+                b[off : off + len(data)] = data
+                return
+        self._mem[addr] = bytearray(data)
 
 
 class JLinkBackend:

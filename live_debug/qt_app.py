@@ -39,15 +39,20 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from dataclasses import replace
 from .backend import (
     Backend,
     JLinkBackend,
     MockBackend,
     ReadRegion,
     Var,
+    apply_bitfield_write,
     coalesce_read_regions,
     format_values,
+    format_var_values,
     pack_value,
+    parse_formatted_value,
+    resolve_pointer_var_addr,
     unpack_value,
 )
 from .core import (
@@ -296,6 +301,7 @@ class LiveDebugMainWindow(QWidget):
             on_set_subplot=self._set_watch_subplot,
             on_toggle_norm=self._toggle_watch_norm,
             on_extra_menu=self._populate_hud_extra_menu,
+            on_set_format=self._set_watch_format,
         )
         self.stage.hud = self.hud
         self.hud.open_palette_requested.connect(self._open_symbol_palette)
@@ -1246,8 +1252,10 @@ class LiveDebugMainWindow(QWidget):
         self.symbols = []
         if isinstance(self.backend, MockBackend):
             for var in self.backend.symbols.values():
-                self.symbols.append(Var(var.name, var.addr, var.size, var.dtype, var.count,
-                                        is_struct=var.is_struct, layout=var.layout))
+                self.symbols.append(replace(
+                    var,
+                    enum_map=dict(var.enum_map) if var.enum_map else None,
+                ))
         elif self.elf_path:
             for s in list_symbols(self.elf_path):
                 dtype, count = infer_dtype(s.name, s.size)
@@ -1297,42 +1305,75 @@ class LiveDebugMainWindow(QWidget):
             self._log("DWARF: 无类型信息", "info")
             return
         by_name = {v.name: v for v in self.symbols}
-        n_struct = n_arr = n_refine = 0
+        n_struct = n_arr = n_ptr = n_enum = n_refine = 0
         for name, node in d.items():
             var = by_name.get(name)
             if var is None:
                 continue
             if node.kind in ("struct", "union"):
                 var.is_struct = True
+                var.is_ptr = False
+                var.enum_map = None
                 var.layout = node
                 var.dtype = "u8"
                 var.count = max(1, node.size)
                 n_struct += 1
-            elif node.kind == "array" and node.elem is not None:
+            elif node.kind == "ptr":
+                var.is_ptr = True
+                var.is_struct = False
+                var.enum_map = None
                 var.layout = node
-                if node.elem.kind == "base":
-                    var.dtype = node.elem.dtype
+                var.dtype = node.dtype or "u32"
+                var.count = 1
+                n_ptr += 1
+            elif node.kind == "enum":
+                var.is_ptr = False
+                var.is_struct = False
+                var.enum_map = dict(node.enum_map) if node.enum_map else None
+                var.layout = node
+                var.dtype = node.dtype or "i32"
+                var.count = max(1, var.size // max(1, node.size or 4))
+                n_enum += 1
+            elif node.kind == "array" and node.elem is not None:
+                var.is_ptr = False
+                var.layout = node
+                if node.elem.kind in ("base", "enum", "ptr"):
+                    var.dtype = node.elem.dtype or "u32"
                     var.count = node.count
                     var.is_struct = False
+                    var.enum_map = dict(node.elem.enum_map) if node.elem.enum_map else None
                 else:
                     var.dtype = "u8"
                     var.count = node.count
+                    var.enum_map = None
                 n_arr += 1
             elif node.kind == "base" and var.dtype != node.dtype:
+                var.is_ptr = False
+                var.enum_map = None
                 var.dtype = node.dtype
-                var.count = max(1, var.size // node.size)
+                var.count = max(1, var.size // max(1, node.size or 1))
                 var.layout = None
                 n_refine += 1
-        self._log(f"DWARF: {n_struct} 结构体 / {n_arr} 数组 / {n_refine} 修正", "info")
+        self._log(
+            f"DWARF: {n_struct} 结构体 / {n_arr} 数组 / {n_ptr} 指针 / {n_enum} 枚举 / {n_refine} 修正",
+            "info",
+        )
         for it in self.watch:
             nv = by_name.get(it.var.name)
             if nv is not None:
                 it.var.is_struct = nv.is_struct
+                it.var.is_ptr = nv.is_ptr
+                it.var.enum_map = dict(nv.enum_map) if nv.enum_map else None
+                it.var.bit_offset = nv.bit_offset
+                it.var.bit_size = nv.bit_size
                 it.var.layout = nv.layout
                 it.var.dtype = nv.dtype
                 it.var.count = nv.count
+                it.set_display_format(it.fmt)
         self._sync_view_watches(sync_ui=False)
         self._sync_hud_and_views()
+        if self._palette_dlg is not None and self._palette_dlg.isVisible():
+            self._palette_dlg.refresh()
         if self._palette_dlg is not None and self._palette_dlg.isVisible():
             self._palette_dlg.refresh()
         for pv in self._all_views(PoseView):
@@ -1570,6 +1611,28 @@ class LiveDebugMainWindow(QWidget):
             wv.canvas.channel_norm[name] = it.normalized
         self._sync_hud_and_views()
 
+    def _set_watch_format(self, name: str, fmt: str) -> None:
+        nf = (fmt or "auto").strip().lower()
+        it = next((w for w in self.watch if w.var.name == name), None)
+        with self._state_lock:
+            if it is not None:
+                it.set_display_format(nf)
+            cvar = self._child_vars.get(name)
+            if cvar is not None:
+                cvar.fmt = nf
+        row = self.hud._root_rows.get(name) or self.hud._all_child_by_name.get(name)
+        if row is not None:
+            row.var.fmt = nf
+        if it is not None and (it.last_vals or it.last_raw):
+            snap = {name: (it.last_vals, it.last_raw)}
+            self.hud.update_values(snap, [(name, it.last_vals, it.last_raw)])
+        elif name in self._child_last_vals:
+            vals = self._child_last_vals[name]
+            self.hud.update_values({}, [(name, vals, b"")])
+        if self._hist_dlg is not None and self._hist_dlg.isVisible():
+            self._hist_dlg.refresh_table()
+        self._sync_hud_and_views()
+
     def _on_hud_children(self, child_map: dict[str, Var]) -> None:
         with self._state_lock:
             self._child_vars = child_map
@@ -1634,16 +1697,20 @@ class LiveDebugMainWindow(QWidget):
             show_message_box(self, "information", "提示", "请先连接设备")
             return
         try:
-            parts = [p for p in text.replace(",", " ").split() if p]
-            values = [float(p) for p in parts]
-            if var.count > 1 and len(values) != var.count:
-                raise ValueError(f"需 {var.count} 个值")
-            if var.count == 1 and not values:
-                raise ValueError("需 1 个值")
-            if var.dtype in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"):
-                values = [int(round(v)) for v in values]
-            data = pack_value(var, values)
-            self.backend.write(var.addr, data)
+            values = parse_formatted_value(var, text)
+            if var.is_dynamic_ptr:
+                target_addr = resolve_pointer_var_addr(
+                    var, lambda a, s: self.backend.read(a, s)
+                )
+                if target_addr is None:
+                    raise ValueError(f"{var.name} 当前指针为 NULL 或越界，无法写入")
+            else:
+                target_addr = var.addr
+            if var.bit_size > 0:
+                data = apply_bitfield_write(self.backend, target_addr, var, int(values[0]))
+            else:
+                data = pack_value(var, values)
+                self.backend.write(target_addr, data)
             self._pose_var_cache.pop(var.name, None)
             self._child_last_vals.pop(var.name, None)
             if self._paused:
@@ -1652,7 +1719,11 @@ class LiveDebugMainWindow(QWidget):
                         it.last_vals = list(values)
                         it.last_raw = data
                 self._sync_hud_and_views()
-            self._log(f"写入 {var.name} = {format_values(values)}", "ok")
+                self.hud.update_values(
+                    {var.name: (list(values), data)},
+                    [(var.name, list(values), data)],
+                )
+            self._log(f"写入 {var.name} = {format_var_values(var, values, data)}", "ok")
         except Exception as exc:  # noqa: BLE001
             show_message_box(self, "warning", "写入失败", str(exc))
 
@@ -1695,7 +1766,14 @@ class LiveDebugMainWindow(QWidget):
         if var is not None and self.backend is not None and self.backend.connected:
             try:
                 with self._state_lock:
-                    raw = self.backend.read(var.addr, var.total_bytes)
+                    target_addr = (
+                        resolve_pointer_var_addr(var, lambda a, s: self.backend.read(a, s))
+                        if var.is_dynamic_ptr
+                        else var.addr
+                    )
+                    if target_addr is None:
+                        return None
+                    raw = self.backend.read(target_addr, var.total_bytes)
                 vals = unpack_value(var, raw)
                 self._pose_var_cache[name] = vals
                 return vals
@@ -1915,7 +1993,9 @@ class LiveDebugMainWindow(QWidget):
         self.conn_btn.style().polish(self.conn_btn)
         self._update_status_bar()
 
-    def _snapshot_read_plan(self) -> tuple[tuple, list[Var], set[str], set[str], list[ReadRegion]]:
+    def _snapshot_read_plan(
+        self,
+    ) -> tuple[tuple, list[Var], list[Var], list[Var], set[str], set[str], list[ReadRegion]]:
         with self._state_lock:
             roots = [w.var for w in self.watch if w.var.total_bytes > 0]
             root_names = {v.name for v in roots}
@@ -1923,9 +2003,72 @@ class LiveDebugMainWindow(QWidget):
                            if cid not in root_names and v.total_bytes > 0]
         child_names = {cid for cid, _ in child_pairs}
         all_vars = roots + [v for _, v in child_pairs]
-        key = tuple((v.name, v.addr, v.total_bytes) for v in all_vars)
-        regions = coalesce_read_regions(all_vars, max_gap=256, max_block_bytes=1024)
-        return key, all_vars, root_names, child_names, regions
+        static_vars = [v for v in all_vars if not v.is_dynamic_ptr]
+        dynamic_vars = [v for v in all_vars if v.is_dynamic_ptr]
+        key = tuple(
+            (v.name, v.addr, v.total_bytes, v.deref_offsets, v.ptr_root, v.bit_offset, v.bit_size)
+            for v in all_vars
+        )
+        static_regions = coalesce_read_regions(static_vars, max_gap=256, max_block_bytes=1024)
+        return key, all_vars, static_vars, dynamic_vars, root_names, child_names, static_regions
+
+    def _read_regions_raw(self, regions: list[ReadRegion]) -> list[bytes]:
+        if not regions:
+            return []
+        try:
+            raw_map = self.backend.read_regions(regions)
+            return [raw_map[id(r)] for r in regions]
+        except Exception:  # noqa: BLE001
+            blobs: list[bytes] = []
+            for r in regions:
+                try:
+                    blobs.append(self.backend.read(r.addr, r.size))
+                except Exception:  # noqa: BLE001
+                    blobs.append(b"")
+            return blobs
+
+    def _poll_dynamic_vars(
+        self,
+        dynamic_vars: list[Var],
+        static_vars: list[Var],
+        static_snaps: list,
+        static_csnaps: list,
+        root_names: set[str],
+        child_names: set[str],
+    ) -> tuple[list, list, int]:
+        """Resolve runtime pointer chains safely and coalesce target SWD reads."""
+        if not dynamic_vars:
+            return [], [], 0
+        static_by_name = {v.name: v for v in static_vars}
+        ptr_cache: dict[int, int] = {}
+        for nm, _vals, raw in static_snaps + static_csnaps:
+            sv = static_by_name.get(nm)
+            if sv is not None and sv.is_ptr and len(raw) >= 4:
+                ptr_cache[sv.addr] = int.from_bytes(raw[:4], "little")
+
+        def _safe_read_ptr(addr: int, sz: int) -> bytes:
+            try:
+                return self.backend.read(addr, sz)
+            except Exception:  # noqa: BLE001
+                return b""
+
+        proxies: list[Var] = []
+        for dv in dynamic_vars:
+            taddr = resolve_pointer_var_addr(dv, _safe_read_ptr, ptr_cache=ptr_cache)
+            if taddr is not None:
+                proxies.append(replace(dv, addr=taddr))
+
+        dyn_regions = coalesce_read_regions(proxies, max_gap=256, max_block_bytes=1024) if proxies else []
+        dyn_blobs = self._read_regions_raw(dyn_regions)
+        dyn_snaps, dyn_csnaps = self._unpack_regions(dyn_regions, dyn_blobs, root_names, child_names)
+        got_names = {n for n, _, _ in dyn_snaps} | {n for n, _, _ in dyn_csnaps}
+        for dv in dynamic_vars:
+            if dv.name not in got_names:
+                if dv.name in root_names:
+                    dyn_snaps.append((dv.name, [], b""))
+                elif dv.name in child_names:
+                    dyn_csnaps.append((dv.name, [], b""))
+        return dyn_snaps, dyn_csnaps, len(dyn_regions)
 
     @staticmethod
     def _unpack_regions(
@@ -1962,6 +2105,8 @@ class LiveDebugMainWindow(QWidget):
             run_id = self._run_id
         cached_key: tuple | None = None
         all_vars: list[Var] = []
+        static_vars: list[Var] = []
+        dynamic_vars: list[Var] = []
         root_names: set[str] = set()
         child_names: set[str] = set()
         regions: list[ReadRegion] = []
@@ -2009,18 +2154,24 @@ class LiveDebugMainWindow(QWidget):
 
                 with self._state_lock:
                     cur_key = tuple(
-                        (w.var.name, w.var.addr, w.var.total_bytes) for w in self.watch if w.var.total_bytes > 0
+                        (w.var.name, w.var.addr, w.var.total_bytes, w.var.deref_offsets,
+                         w.var.ptr_root, w.var.bit_offset, w.var.bit_size)
+                        for w in self.watch if w.var.total_bytes > 0
                     ) + tuple(
-                        (cid, v.addr, v.total_bytes)
+                        (cid, v.addr, v.total_bytes, v.deref_offsets,
+                         v.ptr_root, v.bit_offset, v.bit_size)
                         for cid, v in self._child_vars.items()
-                        if v.total_bytes > 0
+                        if cid not in {w.var.name for w in self.watch} and v.total_bytes > 0
                     )
                 if cur_key != cached_key:
-                    cached_key, all_vars, root_names, child_names, regions = self._snapshot_read_plan()
+                    (
+                        cached_key, all_vars, static_vars, dynamic_vars,
+                        root_names, child_names, regions,
+                    ) = self._snapshot_read_plan()
                     if len(cur_key) != len(cached_key):
                         cached_key = cur_key
 
-                if not regions:
+                if not regions and not dynamic_vars:
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
                         hss_key = None
@@ -2028,8 +2179,12 @@ class LiveDebugMainWindow(QWidget):
                     time.sleep(0.02)
                     continue
 
-                # Prefer SEGGER J-Link HSS hardware sampling when enabled & supported
-                if is_jlink and self.cfg.get("jlink_hss", True) and not hss_disabled:
+                if dynamic_vars and is_jlink and self.backend.hss_active:
+                    self.backend.hss_stop()
+                    hss_key = None
+
+                # Prefer SEGGER J-Link HSS hardware sampling when enabled, supported, & static
+                if is_jlink and self.cfg.get("jlink_hss", True) and not hss_disabled and not dynamic_vars:
                     if not hss_caps_queried:
                         hss_caps_queried = True
                         hss_caps = self.backend.hss_get_caps()
@@ -2186,20 +2341,11 @@ class LiveDebugMainWindow(QWidget):
                     pass
 
                 t_before = time.monotonic()
-                try:
-                    raw_map = self.backend.read_regions(regions)
-                    blobs = [raw_map[id(r)] for r in regions]
-                except Exception:  # noqa: BLE001
-                    blobs = []
-                    for r in regions:
-                        try:
-                            blobs.append(self.backend.read(r.addr, r.size))
-                        except Exception:  # noqa: BLE001
-                            blobs.append(b"")
-                t_after = time.monotonic()
+                blobs = self._read_regions_raw(regions)
                 if _should_stop() or _paused_or_epoch_changed():
                     continue
                 if regions and all(not b for b in blobs):
+                    t_after = time.monotonic()
                     swd_err_streak += 1
                     pacing_ready = False
                     if swd_err_streak >= 10 and not swd_err_warned:
@@ -2212,16 +2358,27 @@ class LiveDebugMainWindow(QWidget):
                         ))
                     time.sleep(max(0.01, min(0.05, period)))
                     continue
+                snaps, c_snaps = self._unpack_regions(regions, blobs, root_names, child_names)
+                dyn_rc = 0
+                if dynamic_vars:
+                    d_snaps, d_csnaps, dyn_rc = self._poll_dynamic_vars(
+                        dynamic_vars, static_vars, snaps, c_snaps, root_names, child_names
+                    )
+                    snaps.extend(d_snaps)
+                    c_snaps.extend(d_csnaps)
+                t_after = time.monotonic()
+                if _should_stop() or _paused_or_epoch_changed():
+                    continue
                 swd_err_streak = 0
                 swd_err_warned = False
                 t_s = max(last_t, ((t_before + t_after) * 0.5) - self._t0)
                 last_t = t_s
 
-                snaps, c_snaps = self._unpack_regions(regions, blobs, root_names, child_names)
                 skip_inc = 0
                 if pacing_ready and not is_mock and (t_after - next_t) > period * 0.5:
                     skip_inc = max(1, int((t_after - next_t) // period))
-                mode_tag = "Mock" if is_mock else f"SWD×{len(regions)}"
+                n_blocks = len(regions) + dyn_rc
+                mode_tag = "Mock" if is_mock else f"SWD×{n_blocks}" + ("*" if dynamic_vars else "")
                 self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
                 if not pacing_ready:
@@ -2278,7 +2435,11 @@ class LiveDebugMainWindow(QWidget):
                     for w in self.watch:
                         got = by_name.get(w.var.name)
                         if got is not None:
-                            w.append_sample(t, got[0], got[1])
+                            if got[0] or not w.var.is_dynamic_ptr:
+                                w.append_sample(t, got[0], got[1])
+                            else:
+                                w.last_vals = []
+                                w.last_raw = b""
                     last_by_name = by_name
                     last_children = child_snaps
         except queue.Empty:
@@ -2305,6 +2466,8 @@ class LiveDebugMainWindow(QWidget):
             for cid, vals, _raw in last_children:
                 if vals:
                     self._child_last_vals[cid] = vals
+                else:
+                    self._child_last_vals.pop(cid, None)
             self._wave_dirty = True
             self._pose_dirty = True
             self._aux_dirty = True

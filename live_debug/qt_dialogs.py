@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .backend import _SIZES, Var, format_values
+from .backend import _SIZES, Var, format_values, format_var_values
 from .core import (
     DARK_THEME,
     FIT_METHODS,
@@ -64,6 +64,7 @@ from .qt_plots import compute_fft_auto_range, compute_fft_spectrum, extract_sign
 from .qt_theme import (
     MONO_FONT_FALLBACK_CSS,
     BackdropRefreshWatcher,
+    DialogOpenAnimator,
     ask_open_file,
     hex_to_rgba,
     invalidate_backdrop_caches,
@@ -140,6 +141,7 @@ class TargetPopover(QDialog):
         self.setWindowTitle("目标配置")
         self.setModal(True)
         self.setFixedWidth(510)
+        self._dlg_anim = DialogOpenAnimator(self)
         self._on_apply = on_apply
         self._last_dir = last_dir
         self._remember_dir = remember_dir
@@ -379,6 +381,7 @@ class SymbolPaletteDialog(QDialog):
         self._on_add_watch = on_add_watch
         self._on_bind_pose = on_bind_pose
         self._get_cfg = get_cfg
+        self._dlg_anim = DialogOpenAnimator(self, get_cfg)
         self._nodes: dict[int, Var] = {}
 
         lay = QVBoxLayout(self)
@@ -438,7 +441,16 @@ class SymbolPaletteDialog(QDialog):
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
 
     def _insert_item(self, parent: QTreeWidgetItem | None, var: Var) -> QTreeWidgetItem:
-        cols = [var.name, f"0x{var.addr:08X}", str(var.size), type_label(var)]
+        if var.is_dynamic_ptr:
+            offs = "→".join(f"+0x{o:X}" for o in var.deref_offsets[-2:])
+            addr_txt = f"动态 ({offs})" if len(var.deref_offsets) <= 2 else f"动态 (*×{len(var.deref_offsets)})"
+        else:
+            addr_txt = f"0x{var.addr:08X}"
+        if var.bit_size > 0 and var.bit_offset is not None:
+            hi = var.bit_offset + var.bit_size - 1
+            addr_txt += f" [{var.bit_offset}..{hi}]" if var.bit_size > 1 else f" [{var.bit_offset}]"
+        sz_txt = f"{var.bit_size}b" if var.bit_size > 0 else str(var.size)
+        cols = [var.name, addr_txt, sz_txt, type_label(var)]
         item = QTreeWidgetItem(self.tree, cols) if parent is None else QTreeWidgetItem(parent, cols)
         self._nodes[id(item)] = var
         if expandable(var):
@@ -582,14 +594,20 @@ class _HistoryTableModel(QAbstractTableModel):
             src_idx = min(n_total - 1, self._k0 + r)
             if c == 0:
                 return self._t_fmt.format(float(ts[src_idx]))
-            return format_values(self._item.row_values(src_idx), float_sig=10)
+            return format_var_values(
+                self._item.var, self._item.row_values(src_idx),
+                fmt_override=self._item.fmt, float_sig=10,
+            )
         k = self._k0 + r
         t = self._t0 + k / self._rate
         if c == 0:
             return self._t_fmt.format(t)
         src_idx = int(np.searchsorted(ts, t, side="right")) - 1
         src_idx = max(0, min(n_total - 1, src_idx))
-        return format_values(self._item.row_values(src_idx), float_sig=10)
+        return format_var_values(
+            self._item.var, self._item.row_values(src_idx),
+            fmt_override=self._item.fmt, float_sig=10,
+        )
 
 
 class HistoryDialog(QDialog):
@@ -605,6 +623,7 @@ class HistoryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("历史数据")
         self.resize(740, 510)
+        self._dlg_anim = DialogOpenAnimator(self)
         self._get_watch = get_watch
         self._get_disp_hz = get_disp_hz
 
@@ -771,6 +790,7 @@ class SettingsDialog(QDialog):
         self.setObjectName("settingsCard")
         self.resize(620, 610)
         self.cfg = cfg
+        self._dlg_anim = DialogOpenAnimator(self, lambda: self.cfg)
         self._on_apply = on_apply
         self._log = log_fn
         self._on_check_update = on_check_update
@@ -1398,6 +1418,7 @@ class CurveFitDialog(QDialog):
         self.setWindowTitle("A/B 区间函数拟合")
         self.resize(650, 650)
         self.setModal(False)
+        self._dlg_anim = DialogOpenAnimator(self, self._get_cfg)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -2091,6 +2112,7 @@ class IntervalSpectrumDialog(QDialog):
         self.setWindowTitle("A/B 区间频谱分析 (FFT)")
         self.resize(760, 670)
         self.setModal(False)
+        self._dlg_anim = DialogOpenAnimator(self, self._get_cfg)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -2405,6 +2427,7 @@ class UpdateDialog(QDialog):
         self.setMinimumSize(460, 320)
 
         self.cfg = cfg
+        self._dlg_anim = DialogOpenAnimator(self, lambda: self.cfg)
         self.info = info
         self.action = "later"
         self._on_apply_fn = on_apply_fn

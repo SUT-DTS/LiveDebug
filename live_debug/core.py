@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .backend import _SIZES, Var
+from .backend import _SIZES, Var, var_display_scale
 
 PALETTE = [
     "#A8C7FA", "#FFB787", "#81C995", "#D0BCFF", "#7BDFF2",
@@ -473,8 +473,39 @@ def euler_ryp_to_matrix(roll_yaw_pitch) -> np.ndarray:
     return rz @ ry @ rx
 
 
+def _node_type_label(node, depth: int = 0) -> str:
+    if node is None:
+        return "void"
+    kind = getattr(node, "kind", "")
+    if kind == "ptr":
+        if depth >= 4:
+            return "ptr"
+        elem = getattr(node, "elem", None)
+        return (_node_type_label(elem, depth + 1) + "*") if elem is not None else "void*"
+    if kind == "enum":
+        bs = int(getattr(node, "bit_size", 0) or 0)
+        return f"enum:{bs}" if bs > 0 else "enum"
+    if kind in ("struct", "union"):
+        return getattr(node, "name", "") or kind
+    if kind == "array":
+        es = _node_type_label(getattr(node, "elem", None), depth + 1)
+        return f"{es}[{getattr(node, 'count', 1)}]"
+    bs = int(getattr(node, "bit_size", 0) or 0)
+    dt = getattr(node, "dtype", "") or "u8"
+    if bs > 0:
+        return f"{dt}:{bs}"
+    cnt = int(getattr(node, "count", 1) or 1)
+    return f"{dt}[{cnt}]" if cnt > 1 else dt
+
+
 def type_label(var: Var) -> str:
     """Short human-readable type string for a Var."""
+    if var.is_ptr:
+        return _node_type_label(var.layout) if var.layout is not None else "ptr"
+    if var.bit_size > 0:
+        return f"enum:{var.bit_size}" if var.enum_map else f"{var.dtype}:{var.bit_size}"
+    if var.enum_map:
+        return "enum"
     if var.is_struct:
         node = var.layout
         kind = node.kind if node is not None else "struct"
@@ -485,66 +516,179 @@ def type_label(var: Var) -> str:
 
 
 def expandable(var: Var) -> bool:
-    """Return True if var has struct/union members or array elements."""
+    """Return True if var has struct/union members, array elements, or a typed pointer target."""
     node = var.layout
     if node is not None:
         if node.kind in ("struct", "union"):
             return bool(node.members)
         if node.kind == "array":
             return node.count > 0 and node.elem is not None
+        if node.kind == "ptr":
+            elem = node.elem
+            if elem is None:
+                return False
+            if elem.kind in ("struct", "union"):
+                return bool(elem.members)
+            if elem.kind == "array":
+                return elem.count > 0 and elem.elem is not None
+            return elem.kind in ("base", "enum", "ptr")
     return (not var.is_struct) and var.count > 1 and var.dtype in _SIZES
 
 
+def _arrow_prefix(name: str) -> str:
+    return f"({name})" if name.startswith("*") else name
+
+
+def _child_loc(parent: Var, delta_off: int) -> tuple[int, int, tuple[int, ...]]:
+    """Compute ``(addr, ptr_root, deref_offsets)`` for a child offset from ``parent``."""
+    off = int(delta_off)
+    if parent.is_ptr:
+        root = parent.ptr_root if parent.is_dynamic_ptr else parent.addr
+        return 0, root, parent.deref_offsets + (off,)
+    if parent.is_dynamic_ptr:
+        return 0, parent.ptr_root, parent.deref_offsets[:-1] + (parent.deref_offsets[-1] + off,)
+    return parent.addr + off, 0, ()
+
+
+def _make_child_var(name: str, parent: Var, delta_off: int, mt) -> Var:
+    """Construct a child Var carrying pointer-chase, enum, and bitfield metadata."""
+    addr, ptr_root, deref_offsets = _child_loc(parent, delta_off)
+    kind = getattr(mt, "kind", "")
+    is_s = kind in ("struct", "union")
+    is_p = kind == "ptr"
+    enum_map = dict(mt.enum_map) if getattr(mt, "enum_map", None) else None
+    bit_offset = getattr(mt, "bit_offset", None)
+    bit_size = int(getattr(mt, "bit_size", 0) or 0)
+    if kind in ("base", "enum", "ptr"):
+        dtype = getattr(mt, "dtype", "") or ("u32" if is_p else "i32")
+        count = max(1, int(getattr(mt, "count", 1) or 1))
+    elif kind == "array":
+        elem = getattr(mt, "elem", None)
+        if elem is not None and getattr(elem, "kind", "") in ("base", "enum", "ptr"):
+            dtype = getattr(elem, "dtype", "") or "u32"
+        else:
+            dtype = "u8"
+        count = max(1, int(getattr(mt, "count", 1) or 1))
+    else:
+        dtype = "u8"
+        count = max(1, int(getattr(mt, "size", 1) or 1))
+
+    layout = mt if kind in ("array", "struct", "union", "ptr") else None
+    return Var(
+        name=name,
+        addr=addr,
+        size=int(getattr(mt, "size", 0) or 0),
+        dtype=dtype,
+        count=count,
+        is_struct=is_s,
+        layout=layout,
+        is_ptr=is_p,
+        ptr_root=ptr_root,
+        deref_offsets=deref_offsets,
+        bit_offset=bit_offset,
+        bit_size=bit_size,
+        enum_map=enum_map,
+    )
+
+
 def children_of(var: Var, limit: int = 512) -> list[Var]:
-    """Expand a Var into child Vars (struct members / array elements)."""
+    """Expand a Var into child Vars (struct members / array elements / pointer targets)."""
     node = var.layout
     if node is not None:
         if node.kind in ("struct", "union") and node.members:
-            out = []
-            for mname, off, mt in node.members[:limit]:
-                is_s = mt.kind in ("struct", "union")
-                if mt.kind == "base":
-                    dtype, count = mt.dtype, mt.count
-                elif mt.kind == "array":
-                    dtype = mt.elem.dtype if mt.elem is not None and mt.elem.kind == "base" else "u8"
-                    count = mt.count
-                else:
-                    dtype, count = "u8", max(1, mt.size)
-                out.append(Var(
-                    f"{var.name}.{mname}", var.addr + off, mt.size, dtype, count,
-                    is_struct=is_s,
-                    layout=mt if mt.kind in ("array", "struct", "union") else None,
-                ))
-            return out
+            return [_make_child_var(f"{var.name}.{mname}", var, off, mt)
+                    for mname, off, mt in node.members[:limit]]
         if node.kind == "array" and node.elem is not None:
             e = node.elem
             es = e.size or 4
-            out = []
-            for i in range(min(node.count, limit)):
-                is_s = e.kind in ("struct", "union")
-                if e.kind == "base":
-                    dtype, count = e.dtype, e.count
-                elif e.kind == "array":
-                    dtype = e.elem.dtype if e.elem is not None and e.elem.kind == "base" else "u8"
-                    count = e.count
-                else:
-                    dtype, count = "u8", max(1, e.size)
-                out.append(Var(
-                    f"{var.name}[{i}]", var.addr + i * es, e.size, dtype, count,
-                    is_struct=is_s,
-                    layout=e if e.kind in ("array", "struct", "union") else None,
-                ))
-            return out
+            return [_make_child_var(f"{var.name}[{i}]", var, i * es, e)
+                    for i in range(min(node.count, limit))]
+        if node.kind == "ptr" and node.elem is not None:
+            e = node.elem
+            if e.kind in ("struct", "union"):
+                base = _arrow_prefix(var.name)
+                return [_make_child_var(f"{base}->{mname}", var, off, mt)
+                        for mname, off, mt in e.members[:limit]]
+            if e.kind == "ptr":
+                return [_make_child_var(f"*{var.name}", var, 0, e)]
+            if e.kind == "array" and e.elem is not None:
+                ae = e.elem
+                es = ae.size or 4
+                base = f"(*{var.name})"
+                return [_make_child_var(f"{base}[{i}]", var, i * es, ae)
+                        for i in range(min(e.count, limit))]
+            if e.kind in ("base", "enum"):
+                out = [_make_child_var(f"*{var.name}", var, 0, e)]
+                es = e.size or _SIZES.get(e.dtype, 4) or 4
+                base = _arrow_prefix(var.name)
+                preview_n = min(8, max(0, limit - 1))
+                out.extend(_make_child_var(f"{base}[{i}]", var, i * es, e) for i in range(preview_n))
+                return out
         return []
     if not var.is_struct and var.count > 1 and var.dtype in _SIZES:
         es = _SIZES[var.dtype]
-        return [Var(f"{var.name}[{i}]", var.addr + i * es, es, var.dtype, 1)
-                for i in range(min(var.count, limit))]
+        out: list[Var] = []
+        for i in range(min(var.count, limit)):
+            addr, ptr_root, deref_offsets = _child_loc(var, i * es)
+            out.append(Var(
+                f"{var.name}[{i}]", addr, es, var.dtype, 1,
+                ptr_root=ptr_root, deref_offsets=deref_offsets,
+                bit_offset=var.bit_offset, bit_size=var.bit_size,
+                enum_map=dict(var.enum_map) if var.enum_map else None,
+            ))
+        return out
     return []
 
 
+def _step_child_var(cur: Var, op: str, arg: str) -> Var | None:
+    """Advance one member/index/deref step from ``cur`` without pre-expanding siblings."""
+    node = cur.layout
+    if op == "->":
+        if not cur.is_ptr or node is None:
+            return None
+        elem = getattr(node, "elem", None)
+        if elem is None or getattr(elem, "kind", "") not in ("struct", "union"):
+            return None
+        for mname, off, mt in elem.members:
+            if mname == arg:
+                return _make_child_var(f"{_arrow_prefix(cur.name)}->{mname}", cur, off, mt)
+        return None
+    if op == ".":
+        if node is None or node.kind not in ("struct", "union"):
+            return None
+        for mname, off, mt in node.members:
+            if mname == arg:
+                return _make_child_var(f"{cur.name}.{mname}", cur, off, mt)
+        return None
+    if op == "[]":
+        idx = int(arg)
+        if idx < 0:
+            return None
+        if node is not None:
+            if node.kind == "ptr" and node.elem is not None:
+                e = node.elem
+                es = e.size or _SIZES.get(e.dtype, 4) or 4
+                return _make_child_var(f"{_arrow_prefix(cur.name)}[{idx}]", cur, idx * es, e)
+            if node.kind == "array" and node.elem is not None:
+                if idx >= node.count:
+                    return None
+                e = node.elem
+                es = e.size or 4
+                return _make_child_var(f"{cur.name}[{idx}]", cur, idx * es, e)
+        if not cur.is_struct and cur.count > 1 and cur.dtype in _SIZES and idx < cur.count:
+            es = _SIZES[cur.dtype]
+            addr, ptr_root, deref_offsets = _child_loc(cur, idx * es)
+            return Var(
+                f"{cur.name}[{idx}]", addr, es, cur.dtype, 1,
+                ptr_root=ptr_root, deref_offsets=deref_offsets,
+                bit_offset=cur.bit_offset, bit_size=cur.bit_size,
+                enum_map=dict(cur.enum_map) if cur.enum_map else None,
+            )
+    return None
+
+
 def resolve_var(name: str, symbols: list[Var], *node_maps: dict[str, Var]) -> Var | None:
-    """Resolve a dotted/indexed symbol path such as 'QEKF_INS.q[0]' into a Var."""
+    """Resolve C paths including ``a.b[0]``, ``p->field``, ``*p``, ``**pp``, ``(*pp)->f``."""
     name = (name or "").strip()
     if not name:
         return None
@@ -555,28 +699,81 @@ def resolve_var(name: str, symbols: list[Var], *node_maps: dict[str, Var]) -> Va
     for v in symbols:
         if v.name == name:
             return v
-    m = re.match(r"([^.\[]+)", name)
-    if not m:
-        return None
-    root_name = m.group(1)
-    cur = next((v for v in symbols if v.name == root_name), None)
-    if cur is None:
-        for mapping in node_maps:
-            cur = next((v for v in mapping.values() if v.name == root_name), None)
-            if cur is not None:
-                break
-    if cur is None:
-        return None
-    rest = name[m.end():]
-    for tok in re.findall(r"\.([^.\[]+)|\[(\d+)\]", rest):
-        if cur is None or cur.layout is None:
+
+    # Parenthesized deref base like "(*pp)->speed" or "(*pArr)[0]"
+    if name.startswith("("):
+        depth = 0
+        close_idx = -1
+        for i, ch in enumerate(name):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = i
+                    break
+        if close_idx <= 1:
             return None
-        try:
-            kids = children_of(cur)
-        except Exception:  # noqa: BLE001
+        cur = resolve_var(name[1:close_idx], symbols, *node_maps)
+        rest = name[close_idx + 1 :]
+    else:
+        stars = 0
+        while stars < len(name) and name[stars] == "*":
+            stars += 1
+        inner = name[stars:].strip()
+        m = re.match(r"([^.\[\->\s]+)", inner)
+        if not m:
             return None
-        want = f"{cur.name}.{tok[0]}" if tok[0] else f"{cur.name}[{tok[1]}]"
-        cur = next((c for c in kids if c.name == want), None)
+        root_name = m.group(1)
+        cur = next((v for v in symbols if v.name == root_name), None)
+        if cur is None:
+            for mapping in node_maps:
+                cur = next((v for v in mapping.values() if v.name == root_name), None)
+                if cur is not None:
+                    break
+        if cur is None:
+            return None
+        rest = inner[m.end():]
+        if rest:
+            pos = 0
+            for tok in re.finditer(r"->([^.\[\->]+)|\.([^.\[\->]+)|\[(\d+)\]", rest):
+                if tok.start() != pos:
+                    return None
+                pos = tok.end()
+                if tok.group(1):
+                    cur = _step_child_var(cur, "->", tok.group(1))
+                elif tok.group(2):
+                    cur = _step_child_var(cur, ".", tok.group(2))
+                else:
+                    cur = _step_child_var(cur, "[]", tok.group(3))
+                if cur is None:
+                    return None
+            if pos != len(rest):
+                return None
+        for _ in range(stars):
+            if cur is None or not cur.is_ptr or cur.layout is None or cur.layout.elem is None:
+                return None
+            cur = _make_child_var(f"*{cur.name}", cur, 0, cur.layout.elem)
+        return cur
+
+    if cur is None:
+        return None
+    if rest:
+        pos = 0
+        for tok in re.finditer(r"->([^.\[\->]+)|\.([^.\[\->]+)|\[(\d+)\]", rest):
+            if tok.start() != pos:
+                return None
+            pos = tok.end()
+            if tok.group(1):
+                cur = _step_child_var(cur, "->", tok.group(1))
+            elif tok.group(2):
+                cur = _step_child_var(cur, ".", tok.group(2))
+            else:
+                cur = _step_child_var(cur, "[]", tok.group(3))
+            if cur is None:
+                return None
+        if pos != len(rest):
+            return None
     return cur
 
 
@@ -730,12 +927,16 @@ class WatchItem:
     _yhi: float = 0.0
     _yinit: bool = False
     last_vals: list = field(default_factory=list)
+    fmt: str = "auto"
 
     def __post_init__(self) -> None:
         cap = max(64, int(self.maxlen) * 2) if self.maxlen is not None else 1024
         self._cap = cap
         self._start = 0
         self._len = 0
+        self.fmt = (getattr(self.var, "fmt", "auto") or self.fmt or "auto").strip().lower()
+        self.var.fmt = self.fmt
+        self._scale: float = var_display_scale(self.var, self.fmt)
         self._t_buf = np.empty(cap, dtype=np.float64)
         self._y_buf = np.empty(cap, dtype=np.float64)
         self._v_buf: np.ndarray | None = None
@@ -908,7 +1109,7 @@ class WatchItem:
             last_t = float(self._t_buf[self._start + self._len - 1])
             if t < last_t:
                 t = last_t
-        yv = _display_y(vals, self.var.count)
+        yv = _display_y(vals, self.var.count) * self._scale
         if self.maxlen is not None and self._len >= self.maxlen:
             old_t = float(self._t_buf[self._start])
             old_y = float(self._y_buf[self._start])
@@ -982,6 +1183,52 @@ class WatchItem:
                 if yv > self._yhi:
                     self._yhi = yv
         self.last_raw = raw
+
+    def set_display_format(self, fmt: str) -> bool:
+        """Update display format ('auto', 'dec', 'hex', 'bin', 'ascii', 'q15'..) and rescale curve."""
+        nf = (fmt or "auto").strip().lower()
+        old_scale = float(getattr(self, "_scale", 1.0))
+        self.fmt = nf
+        self.var.fmt = nf
+        new_scale = var_display_scale(self.var, nf)
+        self._scale = new_scale
+        if new_scale == old_scale:
+            return False
+        ratio = (new_scale / old_scale) if old_scale != 0.0 else new_scale
+        if self._len > 0:
+            if self._v_buf is not None and self.var.count == 1 and self._v_is_int:
+                self._y_buf[self._start : self._start + self._len] = (
+                    self._v_buf[self._start : self._start + self._len, 0].astype(np.float64) * new_scale
+                )
+            else:
+                self._y_buf[self._start : self._start + self._len] *= ratio
+        if self._arch:
+            self._arch = [
+                (b[0], float(b[1]) * ratio, float(b[2]) * ratio, float(b[3]) * ratio)
+                for b in self._arch
+            ]
+        if self._pend is not None:
+            for idx in (1, 2, 3):
+                self._pend[idx] = float(self._pend[idx]) * ratio
+        if self._yinit:
+            ys = self.disp_view()
+            if len(ys) > 0:
+                self._ylo = float(np.min(ys))
+                self._yhi = float(np.max(ys))
+            else:
+                self._ylo *= ratio
+                self._yhi *= ratio
+                if self._ylo > self._yhi:
+                    self._ylo, self._yhi = self._yhi, self._ylo
+            if self._arch:
+                self._ylo = min(self._ylo, *(float(b[1]) for b in self._arch))
+                self._yhi = max(self._yhi, *(float(b[2]) for b in self._arch))
+        if self._mip_n > 0:
+            self._mip_min[: self._mip_n] *= ratio
+            self._mip_max[: self._mip_n] *= ratio
+            self._mip_last[: self._mip_n] *= ratio
+        self._mip_valid = False
+        return True
 
     def clear_samples(self) -> None:
         self._start = 0

@@ -1637,6 +1637,7 @@ class ColorPickerDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(316)
         self.selected: str | None = None
+        self._dlg_anim = DialogOpenAnimator(self)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
@@ -1895,4 +1896,88 @@ class BackdropRefreshWatcher(QObject):
             elif et in (QEvent.Hide, QEvent.Close):
                 self._timer.stop()
                 self._last_sig = None
+        return False
+
+
+def _cfg_animations_enabled(get_cfg: Callable[[], dict] | None, widget: QWidget) -> bool:
+    if get_cfg is not None:
+        try:
+            c = get_cfg()
+            if isinstance(c, dict):
+                return bool(c.get("animations", True))
+        except Exception:  # noqa: BLE001
+            pass
+    wcfg = getattr(widget, "cfg", None)
+    if isinstance(wcfg, dict):
+        return bool(wcfg.get("animations", True))
+    p = widget.parentWidget()
+    while p is not None:
+        pcfg = getattr(p, "cfg", None)
+        if isinstance(pcfg, dict):
+            return bool(pcfg.get("animations", True))
+        p = p.parentWidget()
+    return True
+
+
+class DialogOpenAnimator(QObject):
+    """Smooth M3 fade-in animation on dialog show when ``cfg['animations']`` is True."""
+
+    def __init__(
+        self,
+        dialog: QWidget,
+        get_cfg: Callable[[], dict] | None = None,
+        duration_ms: int = 140,
+    ) -> None:
+        self._w = dialog
+        self._get_cfg = get_cfg
+        self._duration_ms = max(40, int(duration_ms))
+        self._anim: QVariantAnimation | None = None
+        self.last_animated = False
+        super().__init__(dialog)
+        dialog.installEventFilter(self)
+
+    @staticmethod
+    def _can_fade() -> bool:
+        app = QApplication.instance()
+        return app is not None and app.platformName().lower() != "offscreen"
+
+    def _stop_and_restore(self) -> None:
+        anim = getattr(self, "_anim", None)
+        if anim is not None:
+            anim.stop()
+            self._anim = None
+        w = getattr(self, "_w", None)
+        if w is not None and self._can_fade() and w.windowOpacity() != 1.0:
+            w.setWindowOpacity(1.0)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        w = getattr(self, "_w", None)
+        if w is None or obj is not w:
+            return False
+        et = event.type()
+        if et == QEvent.Show:
+            if event.spontaneous():
+                return False
+            if not _cfg_animations_enabled(self._get_cfg, w):
+                self.last_animated = False
+                self._stop_and_restore()
+                return False
+            if self._anim is not None:
+                self._anim.stop()
+            can_fade = self._can_fade()
+            if can_fade:
+                w.setWindowOpacity(0.18)
+            anim = QVariantAnimation(w)
+            anim.setDuration(self._duration_ms)
+            anim.setStartValue(0.18)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            if can_fade:
+                anim.valueChanged.connect(lambda v: w.setWindowOpacity(float(v)))
+                anim.finished.connect(lambda: w.setWindowOpacity(1.0))
+            self._anim = anim
+            self.last_animated = True
+            anim.start()
+        elif et in (QEvent.Hide, QEvent.Close, QEvent.Destroy):
+            self._stop_and_restore()
         return False

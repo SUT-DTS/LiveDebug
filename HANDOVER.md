@@ -1,14 +1,14 @@
 # 交接文档 — live-debug（J-Link 实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至代码提交 `0e5b941`（`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `4bff7c5` 及本轮 `#11`–`#13`/弹窗动效提交，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
 ## 1. 项目概况与当前位置
 
 - **仓库目录**：`/home/oxide/live_debug_app`
-- **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区）
-- **当前代码基线**：`main` 分支最新代码提交为 `0e5b941`（其后提交更新本交接文档并推送至 `origin/main`）
+- **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
+- **当前代码基线**：`main` 分支基准提交 `4bff7c5`（紧随完成 `#11`–`#13` 与 `DialogOpenAnimator` 提交并更新本交接文档后推送至 `origin/main`）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -22,7 +22,7 @@
 
 ## 2. 功能与优化路线图总进度（对照 30 项规划表）
 
-> 对照此前整理的 30 项规划表，目前已彻底完成 **P0 全部 5 项（`#1`–`#5`）**、**P1 中的 `#6`、`#7`（含扩展拟合与频谱分析）、`#10`**，以及 **`#15` 的一半（Halt/Resume 内核暂停）**；并在路线图之外额外完成了**多窗口桌面工作区、3D 姿态渲染加速与异步加载、整体帧率深度优化、自定义桌面背景与画布半透明合成、完整采集生命周期控制**。
+> 对照此前整理的 30 项规划表，目前已彻底完成 **P0 全部 5 项（`#1`–`#5`）**、**P1 中的 `#6`、`#7`（含扩展拟合与频谱分析）、`#10`、`#11`、`#12`、`#13`**，以及 **`#15` 的一半（Halt/Resume 内核暂停）**；并在路线图之外额外完成了**多窗口桌面工作区、3D 姿态渲染加速与异步加载、整体帧率深度优化、自定义桌面背景与毛玻璃实时透视同步、完整采集生命周期与全新启动/切换 ELF 隔离、启动自动检查更新、Windows 10/11 全链路适配与图形安装向导**。
 
 | 编号 | 类别 | 功能 / 优化项 | 状态 | 说明与对应 Commit / 模块 |
 | :-: | :--- | :--- | :---: | :--- |
@@ -36,9 +36,9 @@
 | **#8** | 波形分析 | 示波器 Trigger 触发与 Pre-Trigger 预触发冻结 | **未开始** | 计划支持上升沿/下降沿/阈值/条件表达式触发与触发前后窗口锁存 |
 | **#9** | 波形分析 | 虚拟数学通道（Math Channels） | **未开始** | 计划支持上位机公式派生曲线（如 `a - b`、`atan2(y, x)`、`sqrt(id^2+iq^2)` 等） |
 | **#10** | 波形分析 | 实时 FFT 频谱图 + XY 相平面图 | **已完成** | `FFTView`（多高点自动居中、手动频段）与 `XYPlotView`（支持变量索引直接选通道）（`928e71e`、`def447f`、`54d06a1`） |
-| **#11** | 符号内存 | 多级指针解引用（Pointer Chasing） | **未开始** | [elfsyms.py](live_debug/elfsyms.py) 当前遇指针即止，需扩展动态地址追踪 |
-| **#12** | 符号内存 | 位域（Bitfield）& 枚举名（Enum）解码 | **未开始** | 需解析 `DW_TAG_enumeration_type` 与位偏移解码/写入 |
-| **#13** | 符号内存 | 多进制与特殊格式显示（Hex / Bin / ASCII / Q-format） | **未开始** | 需在 [backend.py](live_debug/backend.py) / [qt_hud.py](live_debug/qt_hud.py) 支持多进制与 Q15/Q24/Q31 定点数缩放 |
+| **#11** | 符号内存 | 多级指针解引用（Pointer Chasing） | **已完成** | [elfsyms.py](live_debug/elfsyms.py) 环保护解析 `DW_TAG_pointer_type`；[core.py](live_debug/core.py) 展开 `p->m`/`*p`/`**pp`/`p[i]`；[qt_app.py](live_debug/qt_app.py) 每周期 `resolve_pointer_var_addr` 安全防野指针 + 合并读动态地址，自动退/复 HSS |
+| **#12** | 符号内存 | 位域（Bitfield）& 枚举名（Enum）解码 | **已完成** | [elfsyms.py](live_debug/elfsyms.py) 解析 `DW_TAG_enumeration_type` 与 DWARF2–5 位域偏移；[backend.py](live_debug/backend.py) 符号扩展解包与 `apply_bitfield_write` RMW 安全写回；[qt_hud.py](live_debug/qt_hud.py) 右键快选枚举 |
+| **#13** | 符号内存 | 多进制与特殊格式显示（Hex / Bin / ASCII / Q-format） | **已完成** | [backend.py](live_debug/backend.py) `format_var_values` / `parse_formatted_value`；[core.py](live_debug/core.py) `WatchItem.set_display_format` 无损保留原始值并缩放曲线；HUD / 历史表 / 写回全链路联动 |
 | **#14** | 调参交互 | 安全调参面板（滑块 / `+/-` 步进 / Toggle / 硬限幅） | **未开始** | 替代双击文本改写，支持上下限保护与参数回滚 |
 | **#15** | 底层调试 | 内核控制（Halt / Run / Reset）+ HardFault 诊断 | **部分完成** | **已完成 Halt / Resume**：真机调用 `jlink.halt()`/`jlink.restart()` 与读取 `R15 PC`，Mock 冻结内部仿真时钟并按 `_t0 = now - _last_sample_t` 无断层续采（`0e5b941`）；**未完成**：单发 Reset（Run/Halt）与 HardFault `CFSR/HFSR/MMFAR/BFAR/PC/LR` 栈帧及 ELF 符号诊断 |
 | **#16** | 底层调试 | CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump | **未开始** | 待新增 `.svd` 解析及任意 RAM/Flash 十六进制监视窗口 |
@@ -68,29 +68,38 @@
    - 解决深色放射渐变 8-bit 色阶条纹问题，引入向量化 `float32` + 交错梯度噪声（IGN）抖动算法；
    - 在设置中新增 **「桌面背景」第 3 标签页**（图片导入、cover/contain/stretch/center 适应模式、模糊半径 `0–40 px`、背景透明与暗角蒙版、`bg_win_opacity` 子窗画布透明）；
    - 彻底理顺采集按钮状态机与 MCU 内核级暂停语义。
+4. **启动自动检查更新、Windows 10/11 适配与图形安装向导**（`6129138`、`3899003`、`c30b9e9`）：
+   - 新增 [updater.py](live_debug/updater.py) 与 `UpdateDialog`，启动静默检查 `SUT-DTS/LiveDebug` 更新，最新版不弹窗、发现新版支持一键升级/跳过，并兼容旧个人/旧组织地址迁移及 GitHub API 限流降级；
+   - Windows 适配注册表/多盘符/PATH/STM32CubeIDE J-Link DLL 搜索、64/32 位位数误配提示、`%APPDATA%` 配置路径、高分屏/`OpenGL` 安全回退与不截断 `show_message_box`；
+   - 提供零依赖 PowerShell WinForms 安装器 [installer/Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)、[Install-LiveDebug.bat](Install-LiveDebug.bat)、跨平台 [install_wizard.py](install_wizard.py) 与 Inno Setup 脚本 [packaging/windows_installer.iss](packaging/windows_installer.iss)。
+5. **全新启动隔离、交互修复、毛玻璃实时透视同步与统一平滑动效**（`4bff7c5` 及本轮）：
+   - 启动/退出不继承上次遗留窗口与旧变量，切换 ELF 自动清理旧观测并在同工程保留变量；
+   - 窗口编号 `1..N` 复用已关闭最小空闲序号；设置修改统一点击「应用/确定」才写入持久化并刷新；
+   - `BackdropRefreshWatcher` + `backdrop_sig()` 在移动波浪下动态同步设置窗/HUD/弹窗毛玻璃模糊背景，`DialogOpenAnimator` 为全部弹窗增加 `OutCubic` 渐显动效。
 
 ---
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **20,818 行 Python 代码**（核心包 18,090 行 + 测试 2,728 行）。
+目前 `live_debug/` 与 `tests/` 合计 **25,688 行 Python 代码**（核心包 21,246 行 + 测试 4,442 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
 | 文件 | 行数 | 核心职责与主要类/符号 |
 | :--- | :---: | :--- |
-| [core.py](live_debug/core.py) | 2175 | 主题色板 `DARK_THEME` / `LIGHT_THEME` / `THEME_PRESETS`；配置持久化 `build_initial_config`（`cfg_version=7`，含 `bg_*`）/`load_config`/`save_config`；DWARF 成员展开 `children_of` / `expandable`；`WatchItem`（环形+归档+Min/Max 金字塔）与 `decimate_watch_item`；A/B 区间统计 `compute_interval_stats` / `fmt_dt_interval`；**8 模型时间函数拟合** `FIT_METHODS` / `extract_interval_xy` / `fit_interval_curve`；CSV 导出 |
-| [backend.py](live_debug/backend.py) | 759 | `Var`、`pack`/`unpack`、`ReadRegion`、`coalesce_read_regions`；`Backend` 协议；`MockBackend`（多频混合信号、`tick`/`halt_core`/`resume_core`/`reset_clock`）；`JLinkBackend`（SWD 合并块读 `ReadMemEx`、硬件高速采样 `JLINK_HSS_*`、`halt_core`/`resume_core`/`is_halted` 及 `R15 PC` 读取） |
-| [elfsyms.py](live_debug/elfsyms.py) | 329 | `Symbol`、`TypeNode`、`list_symbols`、`load_dwarf_types`、`infer_dtype` |
+| [core.py](live_debug/core.py) | 2464 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容）；DWARF 结构体/数组/指针/位域/枚举成员展开 `children_of` / `resolve_var`；`WatchItem`（环形+归档+金字塔+`set_display_format` Q-format 缩放）；`decimate_watch_item`；A/B 统计与 8 模型拟合 `fit_interval_curve`；CSV 导出 |
+| [backend.py](live_debug/backend.py) | 1430 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`）与 Windows/Linux `JLinkBackend`（HSS + SWD + Halt/Resume） |
+| [elfsyms.py](live_debug/elfsyms.py) | 461 | `Symbol`、`TypeNode`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`infer_dtype` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 2146 | `LiveDebugMainWindow` 主控台：采集线程与 `_drain_queue`；连接/停止（不断开并冻结画面）/运行（先清零再开采）/断开（清图并自动恢复停核）；MCU 真停核暂停（`Space`）；多窗口生成、预设恢复与布局控制 |
-| [qt_workspace.py](live_debug/qt_workspace.py) | 1015 | `WorkspaceStage`（桌面背景绘制、环形剔除投影阴影、边缘贴靠提示、动画调度）与 `WorkspaceSubWindow`（标题栏、8 向缩放、半透明画布承载） |
-| [qt_wave.py](live_debug/qt_wave.py) | 2531 | `WaveView`、`WaveCanvasWidget`、OpenGL 实例化渲染 `_GLWaveRenderer`；1–4 联动子图与单通道 0–1 归一化；A/B 双标尺交互与底部统计/拟合/频谱栏；多子图拟合叠加过滤 |
-| [qt_plots.py](live_debug/qt_plots.py) | 1378 | `XYPlotView`（变量索引联动相图）、`FFTView`（多高点居中与手动频段）、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
-| [qt_pose.py](live_debug/qt_pose.py) | 1978 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、Painter 算法合批 3D 渲染、轨迹暂停迁移修复、空白/预设模型展示 |
-| [qt_hud.py](live_debug/qt_hud.py) | 1019 | `HudWatchOverlay` 悬浮观察胶囊（拖拽、排序、变量行内写入、3D 姿态绑定、从父工作区取半透明背景） |
-| [qt_dialogs.py](live_debug/qt_dialogs.py) | 2308 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`、`SettingsDialog`（3 标签页：**主题与外观 / 桌面背景 / 采集与存储**）、`_ChannelComboBox` 与 `_sync_combo_items`、`CurveFitDialog`（8 模型参数编辑与防抖自动拟合）、`IntervalSpectrumDialog`（A/B 区间 FFT 与峰表） |
-| [qt_theme.py](live_debug/qt_theme.py) | 1639 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`paint_frosted_glass`、`prepare_canvas_frame_pix`、`paint_canvas_backdrop` 与 `paint_desktop_backdrop`（`float32` IGN 抖动 + 图片模糊/遮罩缓存）、`invalidate_backdrop_caches` |
+| [qt_app.py](live_debug/qt_app.py) | 2769 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、启动自动更新检查与多窗口布局 |
+| [qt_workspace.py](live_debug/qt_workspace.py) | 1104 | `WorkspaceStage`（动态毛玻璃签名 `backdrop_sig`、边缘贴靠、动画调度）与 `WorkspaceSubWindow` |
+| [qt_wave.py](live_debug/qt_wave.py) | 2613 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺与拟合/频谱叠加 |
+| [qt_plots.py](live_debug/qt_plots.py) | 1387 | `XYPlotView`、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
+| [qt_pose.py](live_debug/qt_pose.py) | 2031 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪与平滑透视缓存 |
+| [qt_hud.py](live_debug/qt_hud.py) | 1071 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、行内写入、右键显示格式/枚举快选、3D 绑定、动态毛玻璃同步） |
+| [qt_dialogs.py](live_debug/qt_dialogs.py) | 2611 | `TargetPopover`、`SymbolPaletteDialog`、`HistoryDialog`（支持多进制/Enum/Q-format 渲染）、`SettingsDialog`（应用/取消隔离事务）、`CurveFitDialog`、`IntervalSpectrumDialog`、`UpdateDialog` |
+| [qt_theme.py](live_debug/qt_theme.py) | 1983 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、`DialogOpenAnimator`（统一弹窗平滑渐显）、`paint_frosted_glass` / `paint_desktop_backdrop` |
+| [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
 | [app.py](live_debug/app.py) | 76 | `LiveDebugApp` 兼容导出与 `main()` 入口封装 |
 | [filedialog_theme.py](live_debug/filedialog_theme.py) | 289 | 历史 Tk 风格化文件对话框（保留兼容；Qt 端统一使用 `ask_open_file` / `ask_save_file`） |
 | [\_\_init\_\_.py](live_debug/__init__.py) / [\_\_main\_\_.py](live_debug/__main__.py) | 19 / 6 | 版本号 `__version__ = "0.2.0"`、内置 `vendor/` 回退路径配置、`python -m live_debug` 入口 |
@@ -104,9 +113,12 @@
 | [test_filedialog.py](tests/test_filedialog.py) | 22 | 历史文件对话框基础校验 |
 | [test_mesh3mf.py](tests/test_mesh3mf.py) | 129 | 3MF 解析与顶点聚类抽稀、缓存逻辑 |
 | [test_pose.py](tests/test_pose.py) | 84 | 欧拉角/四元数矩阵转换与姿态绑定 |
-| [test_sampling_engine.py](tests/test_sampling_engine.py) | 247 | 连续地址块合并读 `coalesce_read_regions`、Mock 时钟暂停/恢复语义 |
+| [test_sampling_engine.py](tests/test_sampling_engine.py) | 249 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义 |
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
-| [test_qt_app.py](tests/test_qt_app.py) | 1750 | 主窗口全流程 UI 测试：多子图/归一化、桌面工作区、XY/FFT 视图、A/B 标尺、8 模型拟合、区间频谱、多子图通道下拉防抖、自定义桌面背景、停跑清零与停核暂停回归 |
+| [test_symbols_formats_and_anims.py](tests/test_symbols_formats_and_anims.py) | 362 | GCC DWARF-4/2 真实 ELF 指针环/位域/枚举解析、动态指针追踪与防野指针、RMW 位域写入、多进制/Q15 曲线缩放及 `DialogOpenAnimator` |
+| [test_updater_and_windows.py](tests/test_updater_and_windows.py) | 444 | 更新检测、Git/ZIP 升级路径安全、Windows 注册表/盘符 J-Link 查找、`APPDATA`/字体适配与安装向导 |
+| [test_ux_fixes.py](tests/test_ux_fixes.py) | 217 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离与动态波形下毛玻璃实时同步 |
+| [test_qt_app.py](tests/test_qt_app.py) | 2439 | 主窗口全流程 UI 测试：多子图/归一化、桌面工作区、XY/FFT 视图、A/B 标尺、8 模型拟合、区间频谱、自定义桌面背景与停核暂停 |
 
 ### 3.3 近期核心 Commit 脉络（从 PySide6 落地至当前）
 
@@ -116,10 +128,10 @@
 4. `512670b` / `8ed4c4e`：`#6` 1–4 联动多子图分栏 + 单通道 0–1 归一化 + 空画布网格管理
 5. `928e71e` / `def447f` / `54d06a1` / `c204d8d`：桌面多窗口工作区、`#10` XY 相图 + FFT 频谱、暗夜微光背景与整体帧率大幅优化
 6. `dd4625c`：`#7` 波形 A/B 双标尺区间测量与底部统计栏
-7. `89dac4f`：在 A/B 区间统计栏新增 8 种时间函数模型拟合与波形叠加渲染
-8. `dff3474`：新增 A/B 区间频谱分析（`📊 频谱分析`），修复所有 `QAction.triggered(bool)` 参数陷阱并增强高斯/正弦/指数/幂函数拟合收敛精度
-9. `3510dcc`：修复多子图拟合后 15 Hz `_on_cursor_stats` 重置通道下拉框导致无法切换通道的 bug，并增加多子图拟合曲线按子图归属过滤
-10. `0e5b941`：修复主背景条纹、增加桌面背景设置第 3 标签页与画布半透明合成、重塑「停止/运行/断开」清零逻辑，并完成 `#15` MCU 内核级 Halt/Resume 暂停机制
+7. `89dac4f` / `dff3474` / `3510dcc`：A/B 区间 8 模型拟合、区间 FFT 频谱、多子图下拉防抖与拟合叠加过滤
+8. `0e5b941` / `9c8c4a3`：主背景无条纹抖动与缩放接缝修复、桌面背景页、`#15` Halt/Resume 内核暂停
+9. `6129138` / `3899003` / `c30b9e9`：自动检查更新、Windows 10/11 适配、图形安装器与 Inno Setup 脚本
+10. `4bff7c5` & 本轮提交：全新启动与切换 ELF 隔离、窗口序号复用、设置点击「应用」生效、毛玻璃动态透视同步、弹窗平滑动效，以及 **`#11` 多级指针追踪、`#12` 位域/枚举解码与安全写回、`#13` 多进制/ASCII/Q-format 格式系统**
 
 ---
 
@@ -167,6 +179,17 @@
   - `MockBackend` 冻结内部仿真时钟；
   - 恢复采集时，以 `_t0 = now - _last_sample_t` 重新锚定时间基准，使得时间轴在暂停期间**零断层、零跳变**无缝衔接。
 
+### 4.5 指针追踪、位域 RMW、Q-format 缩放与动效坑位
+1. **多级指针防环与动态地址安全**：
+   - `elfsyms._parse_type` 采用 `(cu.cu_offset, die.offset)` 预注册环保护，使 `struct Node *next;` 自引用结构体零死循环；
+   - 运行期 `_poll_dynamic_vars` 先从本帧静态变量读取结果预填充 `ptr_cache`，再通过 `is_valid_pointer_addr` 过滤 `NULL` 及外设 MMIO 地址（`>= 0x40000000`），仅合并有效目标 RAM 读块；指针为 `NULL` 时不向 `_y_buf` 写入假 `0.0` 或 `NaN`，避免污染极值与 FFT；存在动态指针监视时自动暂停 HSS 并回退 SWD，全部移除后自动恢复 HSS。
+2. **Q-format 波形无损重缩放与位域安全写回**：
+   - `WatchItem._v_buf` 始终保留原始解码整数，`WatchItem.set_display_format()` 按幂比重算 `_y_buf`/`_arch`/`_pend`/`_mip_*`，因此在 `Dec`/`Hex`/`Bin`/`Q15`/`Q24`/`Q31` 之间反复切换零浮点累计漂移；
+   - `apply_bitfield_write()` 严格执行读-改-写，保证写入某位域时不破坏同字内其它控制位或相邻标志（且修复了 `MockBackend.write` 按包含段偏移写入结构体内部成员的问题）。
+3. **动效与测试环境注意**：
+   - `DialogOpenAnimator` 需跳过 Qt `offscreen` 平台的 `setWindowOpacity` 调用（避免无头插件告警刷屏），并在 `eventFilter` 与 `_stop_and_restore` 通过 `getattr(self, "_w", None)` 防护 C++/Python 析构竞态。
+   - **配置持久化注意点**：老窗口进程退出时会在 `closeEvent` 写回内存中的 `cfg`，修改源码或外部重置 `config.json`（如 `"animations": true`）前需确保旧 GUI 实例已关闭。
+
 ---
 
 ## 5. 当前验证状态
@@ -176,11 +199,11 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **50 项** 自动化测试通过（0 失败，0 跳过）。
+- 最近一次实测已确认全部 **76 项** 自动化测试通过（0 失败，0 跳过）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
-1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）表现。
-2. **跨平台打包验证**：`make app`（PyInstaller）成品可执行文件在 Linux / Windows / macOS 的启动与运行时验证（特别是 `bg_win_opacity` 半透明与 OpenGL 上下文兼容性）。
+1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）以及真机多级指针/位域在线写回表现。
+2. **跨平台打包验证**：`make app`（PyInstaller）与 `packaging/windows_installer.iss`（Inno Setup）成品在实体 Windows / Linux 桌面环境的安装、自更新与运行时验证。
 
 ---
 
@@ -190,14 +213,13 @@ QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover
 1. **完成 `#15` 剩余一半：MCU Reset（Run/Halt）与 HardFault 一键诊断**
    - 在 `Backend` / `JLinkBackend`（及 `MockBackend` 模拟桩）补充单片机复位能力与界面单发复位入口（区分 Reset & Run 与 Reset & Halt）；
    - 新增 HardFault 现场读取与诊断：读取 Cortex-M `CFSR`、`HFSR`、`MMFAR`、`BFAR` 及异常压栈帧（`PC`、`LR` 等），结合已加载 `.elf` 的 DWARF/符号表解析所在函数与源码位置，给出可读故障报告。
-2. **真实 J-Link 实体芯片回归验证**：验证 `#1`–`#3`、`#15`（Halt / Resume / Reset）及高刷连续采集的稳定性。
+2. **真实 J-Link 实体芯片回归验证**：验证 `#1`–`#3`、`#11`–`#13`、`#15`（Halt / Resume / Reset）及高刷连续采集的稳定性。
 
 ### 中期高价值 P1 功能补齐（建议顺序）
 3. **`#8` 示波器 Trigger 触发与 Pre-Trigger 预触发冻结**：利用现有 `WatchItem` 环形缓冲能力，在采集引擎后置触发判断状态机（上升沿/下降沿/阈值/简单表达式），触发后采集完后窗长度即自动冻结并定位到触发零点。
 4. **`#9` 虚拟数学通道（Math Channels）**：基于安全 AST 表达式求值支持多变量运算、滤波与微积分，并直接参与波形绘制、XY 相图、FFT 与 A/B 统计拟合。
-5. **`#11`–`#13` DWARF 与符号格式增强**：在 [elfsyms.py](live_debug/elfsyms.py) / [qt_hud.py](live_debug/qt_hud.py) 中陆续补齐多级指针解引用、Bitfield 位域与 Enum 枚举名解码，以及 Hex / Bin / ASCII / Q-format（Q15/Q24/Q31）格式化切换与写入。
-6. **`#14` 安全调参面板**：提供步进微调、硬限幅上下限防飞车与一键回滚。
-7. **`#16` CMSIS-SVD 外设寄存器视图 & Memory Hex Dump** 与 **`#17` ELF 热重载 / `.livedebug` 工程文件 / 离线 CSV 回放**。
+5. **`#14` 安全调参面板**：提供步进微调、硬限幅上下限防飞车与一键回滚。
+6. **`#16` CMSIS-SVD 外设寄存器视图 & Memory Hex Dump** 与 **`#17` ELF 热重载 / `.livedebug` 工程文件 / 离线 CSV 回放**。
 
 ### 长期壁垒 P2 & 架构扩展 P3
 8. **P2 波形+3D 独家协同功能**：

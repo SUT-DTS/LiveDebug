@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QColor, QPainter
 
-from .backend import Var, format_values
+from .backend import DISPLAY_FORMATS, Var, format_var_values
 from .core import WatchItem, children_of, expandable, type_label
 from .elfsyms import format_bytes
 from .qt_theme import (
@@ -69,11 +69,39 @@ def populate_pose_submenu(menu: QMenu, on_bind: Callable[[str], None], cfg: dict
 
 
 def _short_leaf_name(full_name: str) -> str:
-    if "." in full_name:
-        return full_name.rsplit(".", 1)[-1]
-    if "[" in full_name:
-        return "[" + full_name.rsplit("[", 1)[-1]
-    return full_name
+    idx_dot = full_name.rfind(".")
+    idx_arr = full_name.rfind("->")
+    idx_brk = full_name.rfind("[")
+    last = max(idx_dot, idx_arr, idx_brk)
+    if last < 0:
+        return full_name
+    if last == idx_arr:
+        return "->" + full_name[last + 2 :]
+    if last == idx_dot:
+        return full_name[last + 1 :]
+    return full_name[last:]
+
+
+def _var_tooltip(var: Var) -> str:
+    if var.is_dynamic_ptr:
+        offs = "→".join(f"+0x{o:X}" for o in var.deref_offsets)
+        loc = f"动态指针 (*0x{var.ptr_root:08X} {offs})"
+    else:
+        loc = f"0x{var.addr:08X}"
+    if var.bit_size > 0 and var.bit_offset is not None:
+        hi = var.bit_offset + var.bit_size - 1
+        bspan = f"{var.bit_offset}..{hi}" if var.bit_size > 1 else f"{var.bit_offset}"
+        return f"{var.name}  |  {type_label(var)}  |  {loc} [bit {bspan}]"
+    return f"{var.name}  |  {type_label(var)}  |  {loc} ({var.size} B)"
+
+
+def _format_row_text(var: Var, vals, raw: bytes) -> str:
+    if var.is_struct:
+        return format_bytes(raw[:12]) if raw else "—"
+    if var.is_dynamic_ptr and not vals and not raw:
+        return "NULL"
+    txt = format_var_values(var, vals, raw, compact=True)
+    return txt if txt else "—"
 
 
 class WatchRowWidget(QFrame):
@@ -97,6 +125,7 @@ class WatchRowWidget(QFrame):
         on_set_subplot: Callable[[str, int], None] | None = None,
         on_toggle_norm: Callable[[str], None] | None = None,
         on_extra_menu: Callable[[QMenu, Var], None] | None = None,
+        on_set_format: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__()
         self.var = var
@@ -115,6 +144,7 @@ class WatchRowWidget(QFrame):
         self._on_set_subplot = on_set_subplot
         self._on_toggle_norm = on_toggle_norm
         self._on_extra_menu = on_extra_menu
+        self._on_set_format = on_set_format
         self._expanded = False
         self._visible = True
         self._sub_observed = False
@@ -129,7 +159,7 @@ class WatchRowWidget(QFrame):
         self._row_dragging = False
 
         self.setFixedHeight(32)
-        self.setToolTip(f"{var.name}  |  {type_label(var)}  |  0x{var.addr:08X} ({var.size} B)")
+        self.setToolTip(_var_tooltip(var))
         self._apply_row_style()
 
         lay = QHBoxLayout(self)
@@ -392,8 +422,8 @@ class WatchRowWidget(QFrame):
             return
         self._editing = True
         ed = QLineEdit(self)
-        cur = self.val_lbl.text().strip()
-        if cur == "—":
+        cur = (self._last_raw_val or self.val_lbl.text()).strip()
+        if cur in ("—", "NULL"):
             cur = ""
         ed.setText(cur.strip("[]"))
         ed.selectAll()
@@ -432,6 +462,29 @@ class WatchRowWidget(QFrame):
         menu = make_themed_menu(self, cfg)
         if not self.var.is_struct:
             menu.addAction("改写数值", self.start_inline_edit)
+            if self.var.enum_map and len(self.var.enum_map) <= 32:
+                em_menu = add_themed_submenu(menu, "选择枚举值", cfg)
+                cur_txt = self._last_raw_val
+                for ev, ename in self.var.enum_map.items():
+                    act = em_menu.addAction(
+                        f"{ename} ({ev})",
+                        lambda _chk=False, v=ev: self._on_write(self.var, str(v)),
+                    )
+                    act.setCheckable(True)
+                    act.setChecked(cur_txt == f"{ename} ({ev})")
+            if self._on_set_format is not None:
+                fmt_menu = add_themed_submenu(menu, "显示格式", cfg)
+                is_float = self.var.dtype in ("f32", "f64")
+                cur_fmt = (getattr(self.var, "fmt", "auto") or "auto").lower()
+                for fkey, flbl in DISPLAY_FORMATS:
+                    if is_float and fkey.startswith("q"):
+                        continue
+                    act = fmt_menu.addAction(
+                        flbl,
+                        lambda _chk=False, fk=fkey: self._on_set_format(self.var.name, fk),
+                    )
+                    act.setCheckable(True)
+                    act.setChecked(cur_fmt == fkey)
         if self._is_root:
             menu.addAction("通道颜色", lambda: self._on_color(self.var.name))
             menu.addAction("隐藏曲线" if self._visible else "显示曲线",
@@ -491,6 +544,7 @@ class HudWatchOverlay(QFrame):
         on_set_subplot: Callable[[str, int], None] | None = None,
         on_toggle_norm: Callable[[str], None] | None = None,
         on_extra_menu: Callable[[QMenu, Var], None] | None = None,
+        on_set_format: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("hudCard")
@@ -506,6 +560,7 @@ class HudWatchOverlay(QFrame):
         self._on_set_subplot = on_set_subplot
         self._on_toggle_norm = on_toggle_norm
         self._on_extra_menu = on_extra_menu
+        self._on_set_format = on_set_format
 
         self._collapsed = False
         self._root_rows: dict[str, WatchRowWidget] = {}
@@ -816,6 +871,7 @@ class HudWatchOverlay(QFrame):
                     on_set_subplot=self._on_set_subplot,
                     on_toggle_norm=self._on_toggle_norm,
                     on_extra_menu=self._on_extra_menu,
+                    on_set_format=self._on_set_format,
                 )
                 row.set_wave_visible(it.visible)
                 if self._has_win_tags:
@@ -827,6 +883,7 @@ class HudWatchOverlay(QFrame):
             else:
                 row = self._root_rows[it.var.name]
                 row.var = it.var
+                row.setToolTip(_var_tooltip(it.var))
                 row.set_color(it.color)
                 row.set_wave_visible(it.visible)
                 if self._has_win_tags:
@@ -972,6 +1029,7 @@ class HudWatchOverlay(QFrame):
                     on_set_subplot=self._on_set_subplot,
                     on_toggle_norm=self._on_toggle_norm,
                     on_extra_menu=self._on_extra_menu,
+                    on_set_format=self._on_set_format,
                 )
                 if sub_it is not None:
                     crow.set_sub_observed(True, sub_it.color)
@@ -995,20 +1053,14 @@ class HudWatchOverlay(QFrame):
             if got is None:
                 continue
             vals, raw = got
-            if row.var.is_struct:
-                row.set_value_text(format_bytes(raw[:12]))
-            else:
-                row.set_value_text(format_values(vals, compact=True))
+            row.set_value_text(_format_row_text(row.var, vals, raw))
         seen_children: set[str] = set()
         for cid, vals, raw in child_snaps:
             crow = self._all_child_by_name.get(cid)
             if crow is None:
                 continue
             seen_children.add(cid)
-            if crow.var.is_struct:
-                crow.set_value_text(format_bytes(raw[:12]))
-            else:
-                crow.set_value_text(format_values(vals, compact=True))
+            crow.set_value_text(_format_row_text(crow.var, vals, raw))
         for cid, crow in self._all_child_by_name.items():
             if cid in seen_children:
                 continue
@@ -1016,7 +1068,4 @@ class HudWatchOverlay(QFrame):
             if got is None:
                 continue
             vals, raw = got
-            if crow.var.is_struct:
-                crow.set_value_text(format_bytes(raw[:12]))
-            else:
-                crow.set_value_text(format_values(vals, compact=True))
+            crow.set_value_text(_format_row_text(crow.var, vals, raw))
