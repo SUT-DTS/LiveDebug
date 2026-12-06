@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
 import queue
 import threading
 import time
@@ -30,7 +32,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -62,7 +63,13 @@ from .core import (
     save_config,
 )
 from .elfsyms import infer_dtype, list_symbols, load_dwarf_types
-from .qt_dialogs import HistoryDialog, SettingsDialog, SymbolPaletteDialog, TargetPopover
+from .qt_dialogs import (
+    HistoryDialog,
+    SettingsDialog,
+    SymbolPaletteDialog,
+    TargetPopover,
+    UpdateDialog,
+)
 from .qt_hud import HudWatchOverlay
 from .qt_plots import FFTView, XYPlotView
 from .qt_pose import PoseView
@@ -75,10 +82,12 @@ from .qt_theme import (
     invalidate_backdrop_caches,
     make_pause_icon,
     make_themed_menu,
+    show_message_box,
     style_menu,
 )
 from .qt_wave import WaveView
 from .qt_workspace import SNAP_ZONES, WorkspaceStage, WorkspaceSubWindow
+from .updater import UpdateInfo, apply_update, check_for_updates, restart_application
 
 
 class LiveDebugMainWindow(QWidget):
@@ -154,6 +163,16 @@ class LiveDebugMainWindow(QWidget):
         self._picker_dlg: SymbolPaletteDialog | None = None
         self._hist_dlg: HistoryDialog | None = None
         self._settings_dlg: SettingsDialog | None = None
+        self._update_dlg: UpdateDialog | None = None
+
+        self._update_checker = check_for_updates
+        self._update_applier = apply_update
+        self._update_restarter = self._restart_after_update
+        self._upd_checking = False
+        self._upd_result: tuple[UpdateInfo, bool] | None = None
+        self._upd_timer = QTimer(self)
+        self._upd_timer.setInterval(60)
+        self._upd_timer.timeout.connect(self._poll_update_check)
 
         self.setObjectName("root")
         self.setWindowTitle(f"LIVE DEBUG v{__version__}")
@@ -167,6 +186,13 @@ class LiveDebugMainWindow(QWidget):
         self._build_ui()
         self._apply_cfg()
         self._bind_shortcuts()
+
+        if (
+            bool(self.cfg.get("auto_check_update", True))
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+            and not os.environ.get("LIVE_DEBUG_DISABLE_AUTO_UPDATE")
+        ):
+            QTimer.singleShot(850, lambda: self.start_update_check(interactive=False))
 
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
@@ -1098,7 +1124,7 @@ class LiveDebugMainWindow(QWidget):
             self._status_text = "连接失败"
             self._update_status_bar()
             self._log(f"连接失败: {exc}", "error")
-            QMessageBox.critical(self, "连接失败", str(exc))
+            show_message_box(self, "critical", "连接失败", str(exc))
 
     def _load_symbols_from_backend(self) -> None:
         self.symbols = []
@@ -1489,7 +1515,7 @@ class LiveDebugMainWindow(QWidget):
 
     def _write_var_value(self, var: Var, text: str) -> None:
         if self.backend is None or not self.backend.connected:
-            QMessageBox.information(self, "提示", "请先连接设备")
+            show_message_box(self, "information", "提示", "请先连接设备")
             return
         try:
             parts = [p for p in text.replace(",", " ").split() if p]
@@ -1512,7 +1538,7 @@ class LiveDebugMainWindow(QWidget):
                 self._sync_hud_and_views()
             self._log(f"写入 {var.name} = {format_values(values)}", "ok")
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "写入失败", str(exc))
+            show_message_box(self, "warning", "写入失败", str(exc))
 
     def _bind_pose_var(self, kind: str, var: Var) -> None:
         pv = self.pose_view
@@ -1583,7 +1609,7 @@ class LiveDebugMainWindow(QWidget):
         if self._running:
             return
         if self.backend is None or not self.backend.connected:
-            QMessageBox.information(self, "提示", "请先连接设备")
+            show_message_box(self, "information", "提示", "请先连接设备")
             return
         if self._stop_event is not None:
             self._stop_event.set()
@@ -1675,7 +1701,7 @@ class LiveDebugMainWindow(QWidget):
                     for pv in self._all_views(PoseView):
                         pv.set_paused(False)
                     self._log(f"暂停 MCU 内核失败: {exc}", "error")
-                    QMessageBox.warning(self, "暂停失败", str(exc))
+                    show_message_box(self, "warning", "暂停失败", str(exc))
                     return
             self._flush_queued_batches()
             self._status_text = f"MCU 已暂停 ({detail})" if detail else "MCU 已暂停 (Halt)"
@@ -1686,7 +1712,7 @@ class LiveDebugMainWindow(QWidget):
                     self.backend.resume_core()
                 except Exception as exc:  # noqa: BLE001
                     self._log(f"恢复 MCU 运行失败: {exc}", "error")
-                    QMessageBox.warning(self, "恢复失败", str(exc))
+                    show_message_box(self, "warning", "恢复失败", str(exc))
                     return
             # Discard any pre-halt queued batches before re-anchoring timeline to last plotted sample
             self._flush_queued_batches()
@@ -2293,7 +2319,7 @@ class LiveDebugMainWindow(QWidget):
     def _export_csv(self) -> None:
         items = [w for w in self.watch if not w.var.is_struct]
         if not items or all(w.sample_count < 1 and not w._arch for w in items):
-            QMessageBox.information(self, "提示", "暂无可导出样本")
+            show_message_box(self, "information", "提示", "暂无可导出样本")
             return
         default_path = str(Path(self._last_dir("csv")) / "Ozone_DataSampling.csv")
         path = ask_save_file(self, "导出 CSV", default_path, "CSV (*.csv);;所有文件 (*)")
@@ -2305,10 +2331,103 @@ class LiveDebugMainWindow(QWidget):
         n, mode_txt = export_watch_csv(path, items, mode=mode, precision=prec)
         self._log(f"导出 CSV: {Path(path).name} ({n} 行 · {mode_txt})", "ok")
 
+    def start_update_check(
+        self,
+        interactive: bool = False,
+        checker=None,
+    ) -> None:
+        """Start an asynchronous update check (silent when up-to-date unless interactive=True)."""
+        if self._upd_checking:
+            return
+        self._upd_checking = True
+        self._upd_result = None
+        fn = checker or self._update_checker
+        if interactive:
+            self._log("正在检查软件更新…", "info")
+
+        def _worker() -> None:
+            info = fn()
+            self._upd_result = (info, interactive)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._upd_timer.start()
+
+    def _poll_update_check(self) -> None:
+        if self._upd_result is None:
+            return
+        self._upd_timer.stop()
+        self._upd_checking = False
+        info, interactive = self._upd_result
+        self._upd_result = None
+        self._handle_update_result(info, interactive=interactive)
+
+    def _handle_update_result(self, info: UpdateInfo, interactive: bool = False) -> None:
+        """Show UpdateDialog iff a newer version exists; stay silent on startup when up-to-date."""
+        if info.error and not info.has_update:
+            if interactive:
+                self._log(f"检查更新失败: {info.error}", "warn")
+                show_message_box(self, "warning", "检查更新失败", info.error)
+            return
+
+        if not info.has_update:
+            if interactive:
+                self._log(f"当前已是最新版本 v{info.current_version}", "ok")
+                show_message_box(
+                    self,
+                    "information",
+                    "检查更新",
+                    f"当前已是最新版本 (v{info.current_version})。",
+                )
+            return
+
+        skipped = str(self.cfg.get("skipped_update_version") or "")
+        if not interactive and info.target_id and info.target_id == skipped:
+            return
+
+        new_ver = info.latest_version or info.latest_commit or "新版"
+        self._log(f"发现新版本: v{new_ver}", "warn")
+        if self._update_dlg is not None and self._update_dlg.isVisible():
+            self._update_dlg.raise_()
+            return
+        dlg = UpdateDialog(
+            self,
+            self.cfg,
+            info,
+            on_apply_fn=self._update_applier,
+            on_restart_fn=self._update_restarter,
+            on_skip_fn=self._on_skip_update,
+        )
+        g = self.frameGeometry()
+        cx = g.x() + max(20, (g.width() - dlg.width()) // 2)
+        cy = g.y() + max(20, (g.height() - dlg.height()) // 2)
+        dlg.move(cx, cy)
+        self._update_dlg = dlg
+        dlg.open()
+
+    def _on_skip_update(self, info: UpdateInfo) -> None:
+        if info.target_id:
+            self.cfg["skipped_update_version"] = info.target_id
+            save_config(self.cfg)
+            self._log(f"已跳过版本 {info.target_id} 的更新提醒", "info")
+
+    def _restart_after_update(self) -> None:
+        self._log("正在重启应用以应用更新…", "ok")
+        self.close()
+        restart_application()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def _open_settings(self) -> None:
         first = self._settings_dlg is None
         if self._settings_dlg is None:
-            self._settings_dlg = SettingsDialog(self, self.cfg, self._apply_cfg, self._log)
+            self._settings_dlg = SettingsDialog(
+                self,
+                self.cfg,
+                self._apply_cfg,
+                self._log,
+                on_check_update=lambda: self.start_update_check(interactive=True),
+            )
         if first or not self._settings_dlg.isVisible():
             g = self.frameGeometry()
             cx = g.x() + max(20, (g.width() - self._settings_dlg.width()) // 2)
@@ -2321,6 +2440,7 @@ class LiveDebugMainWindow(QWidget):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop_polling()
         self._dwarf_timer.stop()
+        self._upd_timer.stop()
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=0.3)
@@ -2357,7 +2477,8 @@ class LiveDebugMainWindow(QWidget):
 def main() -> None:
     """CLI / GUI entry point for live-debug (PySide6)."""
     import argparse
-    import sys
+
+    mp.freeze_support()
 
     parser = argparse.ArgumentParser(description="live_debug GUI")
     parser.add_argument("--elf", default="", help="ELF/AXF path")
@@ -2365,6 +2486,8 @@ def main() -> None:
     parser.add_argument("--theme", default="", choices=["", "light", "dark"],
                         help="startup theme override")
     args = parser.parse_args()
+
+    import sys
 
     app = QApplication(sys.argv)
     app.setApplicationName("live-debug")

@@ -53,15 +53,18 @@ from .core import (
     _fmt_y,
     compute_interval_stats,
     decimate_watch_item,
+    default_ui_font_family,
     fmt_dt_interval,
     sample_at,
 )
 from .qt_theme import (
+    MONO_FONT_FALLBACK_CSS,
     RightDrawerController,
     choose_color_qt,
     hex_to_rgba,
     is_frosted_grab,
     make_themed_menu,
+    mono_font,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -146,25 +149,30 @@ class _GLWaveRenderer:
         if self._ready is not None:
             return self._ready
         try:
-            fmt = QSurfaceFormat()
-            fmt.setVersion(3, 3)
-            fmt.setProfile(QSurfaceFormat.CoreProfile)
-            ctx = QOpenGLContext()
-            ctx.setFormat(fmt)
-            if not ctx.create():
-                self._ready = False
-                return False
-            surf = QOffscreenSurface()
-            surf.setFormat(ctx.format())
-            surf.create()
-            if not surf.isValid() or not ctx.makeCurrent(surf):
+            ctx = None
+            surf = None
+            ef = None
+            for prof in (QSurfaceFormat.CoreProfile, QSurfaceFormat.CompatibilityProfile):
+                fmt = QSurfaceFormat()
+                fmt.setVersion(3, 3)
+                fmt.setProfile(prof)
+                c = QOpenGLContext()
+                c.setFormat(fmt)
+                if not c.create():
+                    continue
+                s = QOffscreenSurface()
+                s.setFormat(c.format())
+                s.create()
+                if not s.isValid() or not c.makeCurrent(s):
+                    continue
+                extra = c.extraFunctions()
+                if extra is not None and hasattr(extra, "glDrawArraysInstanced") and hasattr(extra, "glVertexAttribDivisor"):
+                    ctx, surf, ef = c, s, extra
+                    break
+            if ctx is None or surf is None or ef is None:
                 self._ready = False
                 return False
             try:
-                ef = ctx.extraFunctions()
-                if ef is None or not hasattr(ef, "glDrawArraysInstanced") or not hasattr(ef, "glVertexAttribDivisor"):
-                    self._ready = False
-                    return False
                 prog = QOpenGLShaderProgram()
                 if (
                     not prog.addShaderFromSourceCode(QOpenGLShader.Vertex, self._VS)
@@ -496,18 +504,18 @@ class WaveCanvasWidget(QWidget):
         self._frame_key: tuple[int, int, float] = (0, 0, 1.0)
         self._grid_base_pix: QPixmap | None = None
         self._grid_base_key: tuple | None = None
-        self._font_axis = QFont("JetBrains Mono", 8)
+        self._font_axis = mono_font(8)
         self._fm_axis = QFontMetricsF(self._font_axis)
         self._font_badge: tuple[str, QFont] | None = None
-        self._font_cal = QFont("JetBrains Mono", 8, QFont.Bold)
+        self._font_cal = mono_font(8, QFont.Bold)
         self._fm_cal = QFontMetricsF(self._font_cal)
-        self._font_fit = QFont("JetBrains Mono", 8, QFont.Bold)
+        self._font_fit = mono_font(8, QFont.Bold)
         self._fm_fit = QFontMetricsF(self._font_fit)
-        self._font_time = QFont("JetBrains Mono", 8, QFont.Normal)
-        self._font_time_bold = QFont("JetBrains Mono", 8, QFont.Bold)
+        self._font_time = mono_font(8, QFont.Normal)
+        self._font_time_bold = mono_font(8, QFont.Bold)
         self._fm_time = QFontMetricsF(self._font_time)
         self._fm_time_bold = QFontMetricsF(self._font_time_bold)
-        self._font_val = QFont("JetBrains Mono", 9, QFont.Bold)
+        self._font_val = mono_font(9, QFont.Bold)
         self._fm_val = QFontMetricsF(self._font_val)
         self._paint_gen: int = 0
         self._fps_t0 = time.monotonic()
@@ -1070,7 +1078,7 @@ class WaveCanvasWidget(QWidget):
                 has_watch = bool(self._filtered_items(visible_only=True, with_data=False))
                 hint = "点击「运行」开始采样（右键或 ⚙ 波形分配子图）" if has_watch else "Ctrl+K 或 ⚙ 波形 添加观测变量"
             self._panes = []
-            fam = str(cfg.get("font_family", "Noto Sans CJK SC"))
+            fam = str(cfg.get("font_family") or default_ui_font_family())
             if self._font_badge is None or self._font_badge[0] != fam:
                 self._font_badge = (fam, QFont(fam, 8))
             badge_font = self._font_badge[1]
@@ -1208,7 +1216,7 @@ class WaveCanvasWidget(QWidget):
             for sp in sub_specs
         ]
 
-        fam = str(cfg.get("font_family", "Noto Sans CJK SC"))
+        fam = str(cfg.get("font_family") or default_ui_font_family())
         if self._font_badge is None or self._font_badge[0] != fam:
             self._font_badge = (fam, QFont(fam, 8))
         badge_font = self._font_badge[1]
@@ -2175,7 +2183,7 @@ class WaveView(QWidget):
 
         cfg = self._get_cfg()
         eb = hex_to_rgba(cfg.get("entry_bg", "#23293A"), 96)
-        mono_css = "font-family: 'JetBrains Mono', monospace; font-size: 8.5pt;"
+        mono_css = f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt;"
         for r in rows:
             rw = QWidget(self._ab_rows_host)
             rw.setStyleSheet(f"background-color: {eb}; border-radius: 6px;")
@@ -2292,7 +2300,7 @@ class WaveView(QWidget):
         )
         col_a = "#60A5FA" if is_dark else "#1D5FD6"
         col_b = "#F5B841" if is_dark else "#C46300"
-        mono = "font-family: 'JetBrains Mono', monospace; font-size: 8.5pt; font-weight: 700; padding: 2px 8px; border-radius: 7px;"
+        mono = f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt; font-weight: 700; padding: 2px 8px; border-radius: 7px;"
         self._ab_a_lbl.setStyleSheet(
             f"{mono} color: {col_a}; background-color: {hex_to_rgba(col_a, 34)};"
         )

@@ -30,6 +30,7 @@ from .qt_theme import (
     hex_to_rgba,
     is_frosted_grab,
     make_themed_menu,
+    mono_font,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -424,7 +425,7 @@ class XYPlotCanvasWidget(QWidget):
             p.setPen(QPen(grid_col, 1, Qt.DashLine))
             p.drawLine(QPointF(left, yz), QPointF(w - right, yz))
 
-        axis_font = QFont("JetBrains Mono", 8)
+        axis_font = mono_font(8)
         p.setFont(axis_font)
         p.setPen(muted_col)
         yspan = yhi - ylo
@@ -1014,7 +1015,7 @@ class FFTCanvasWidget(QWidget):
             p.drawLine(QPointF(xx, top), QPointF(xx, h - bot))
         p.drawRect(left, top, int(xw), int(yh))
 
-        axis_font = QFont("JetBrains Mono", 8)
+        axis_font = mono_font(8)
         p.setFont(axis_font)
         p.setPen(muted_col)
         yspan = ymax - ymin

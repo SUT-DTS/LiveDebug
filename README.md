@@ -61,51 +61,62 @@
 
 ### 4. 外观与工程配置
 - **连接模式可选**：支持 `Download & Reset`（连接并复位运行）与 `Attach`（不打断当前运行直接挂载读取）。
-- **12 套精选主题**：深邃暮蓝、赛博霓虹、深灰青脉、代码极客、电光暗紫、暗林护眼、柔雾晴空、靛蓝仪表、水鸭青润、海空澄蓝、暖纸阅读、薰衣淡紫，配置退出自动保存至 `~/.config/live_debug/config.json`。
+- **12 套精选主题**：深邃暮蓝、赛博霓虹、深灰青脉、代码极客、电光暗紫、暗林护眼、柔雾晴空、靛蓝仪表、水鸭青润、海空澄蓝、暖纸阅读、薰衣淡紫，配置退出自动保存（Linux 为 `~/.config/live_debug/config.json`，Windows 为 `%APPDATA%\live_debug\config.json`）。
+- **自动检查更新**：进入软件后在后台自动检查 `RoboMaster-DTS/LiveDebug` 最新版本；已是最新版本时静默不弹窗，检测到更新时弹出交互窗口可选择「立即更新 / 暂不更新 / 跳过此版本」，也可在 `⚙ 设置 -> 采集与存储 -> 版本更新` 中随时手动检查。
 
 ---
 
 ## 快速开始
 
 ### 环境依赖
-- Python `>= 3.9`
+- Python `>= 3.9`（推荐 64 位）
 - 核心依赖：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`
-- 真机连接依赖：`pylink-square>=1.2.0` 及 SEGGER 官方 [J-Link Software Pack](https://www.segger.com/downloads/jlink/) 驱动
-- *(仓库内 [live_debug/vendor/](live_debug/vendor) 已内置纯 Python 版 `pyelftools` 与 `pylink` 作为回退依赖，保留各自原始开源许可)*
+- 真机连接依赖：`pylink-square>=1.2.0` 及 SEGGER 官方 [J-Link Software Pack](https://www.segger.com/downloads/jlink/) 原生驱动
+- *(仓库内 [live_debug/vendor/](live_debug/vendor) 已内置纯 Python 版 `pyelftools` 与 `pylink` 作为回退依赖，保留各自原始开源许可；但真机通信仍需系统安装 SEGGER 官方驱动提供 `.so` / `.dll`)*
 
-### 安装与运行
+### 各系统安装与运行方式
+
+| 操作系统 | 适配状态 | 说明 |
+| :--- | :--- | :--- |
+| **Linux (x86_64 / ARM64)** | 已适配 | Python 3.9+，支持源码安装、桌面图标与 PyInstaller 打包 |
+| **Windows 10 / 11 (64 位)** | 已适配 | 64 位 Python 3.9+ + Windows 版 SEGGER J-Link 驱动，支持源码运行与 `.exe` 打包 |
+| **macOS (Apple Silicon / Intel)** | 暂无 | 暂未做适配 |
+| **其他系统（FreeBSD 等）** | 暂无 | 暂未做适配 |
+
+---
+
+#### 1. Linux 安装方式
+
+1. **安装系统驱动**：前往 SEGGER 官网下载并安装 [J-Link Software Pack (Linux)](https://www.segger.com/downloads/jlink/)（`.deb` / `.rpm` / `.tgz`，安装包会自动配置 `/opt/SEGGER/JLink` 与 USB udev 规则）。
+2. **克隆并安装依赖**：
 
 ```bash
-# 1. 克隆仓库
 git clone https://github.com/RoboMaster-DTS/LiveDebug.git
 cd LiveDebug
 
-# 2. 安装核心依赖（已包含离线 Mock 模式）
+# 仅离线 Mock 体验：
 pip install -e .
 
-# 如需连接真机 J-Link：
+# 真机 J-Link + 完整功能推荐：
 pip install -e ".[jlink]"
 ```
 
-安装后可直接启动：
+3. **启动程序**：
 
 ```bash
 # 直接运行（可点顶栏目标配置选 ELF 或勾选“离线模拟 Mock”）
 live-debug
 
-# 指定固件 ELF、目标芯片型号或启动主题
+# 或指定 ELF / 芯片型号 / 主题
 live-debug --elf build/your_firmware.elf --device STM32F407IG --theme dark
-```
 
-不安装直接从仓库根目录运行：
-
-```bash
+# 不安装直接从仓库根目录运行：
 python main.py
 # 或
 python -m live_debug
 ```
 
-### 加入 Linux 桌面应用菜单 & 打包独立可执行文件
+4. **加入桌面应用菜单 & 打包独立可执行文件（Linux）**：
 
 ```bash
 # 写入 ~/.local/share/applications/live-debug.desktop 与图标
@@ -114,12 +125,73 @@ python install_desktop.py      # 或 make desktop
 # 从桌面应用菜单卸载
 make uninstall-desktop
 
-# 使用 PyInstaller 打包独立桌面应用（输出在 dist/live-debug）
+# 打包单文件（输出在 dist/live-debug）
 pip install -e ".[app]"
 pyinstaller packaging/live_debug.spec   # 或 make app
 ```
 
-> Windows 下打包或运行真机模式时，请确保 `JLinkARM.dll` 位于系统 `PATH` 或可执行文件同级目录。
+---
+
+#### 2. Windows（Windows 10 / 11）安装方式
+
+1. **安装 Python 3.9+（推荐 64 位）**：
+   - 从 Python 官网或 Anaconda / Miniconda 安装 **64 位** Python；若使用官网安装包，请勾选 **Add python.exe to PATH**。
+2. **安装 SEGGER J-Link Windows 驱动（真机必需）**：
+   - 前往 [SEGGER J-Link Downloads](https://www.segger.com/downloads/jlink/) 下载并安装 **Windows (64-bit / x64)** 版 J-Link Software Pack。
+   - **重要提示**：仅安装 Python 包不会附带 SEGGER 原生库 `JLink_x64.dll` / `JLinkARM.dll`；若缺少该驱动，连接时会提示未找到可用 J-Link 驱动库（旧版本会显示 `Expected to be given a valid DLL.`）。
+   - 若将 J-Link 安装在自定义盘符（如 `D:\SEGGER`）或仅安装了 STM32CubeIDE，程序会自动搜索 Windows 注册表、`PATH`、各盘符 `SEGGER` 与 STM32CubeIDE 插件目录；也可手动设置环境变量 `JLINK_LIB_PATH` 指向 `JLink_x64.dll` 文件路径。
+   - 请保证 Python 与 J-Link DLL 位数一致（64 位 Python 使用 `JLink_x64.dll`，32 位 Python 使用 `JLinkARM.dll`）。
+3. **克隆仓库并安装依赖**（在 PowerShell / CMD 中运行）：
+
+```powershell
+git clone https://github.com/RoboMaster-DTS/LiveDebug.git
+cd LiveDebug
+pip install -e ".[jlink]"
+```
+
+> 若电脑未安装 Git，也可在 GitHub 页面点击 **Code -> Download ZIP** 解压后进入目录执行 `pip install -e ".[jlink]"`。
+
+4. **启动或打包为 Windows 可执行文件**：
+
+```powershell
+# 直接启动：
+python main.py
+# 或使用命令入口：
+live-debug
+
+# 打包为免安装独立 exe（输出在 dist\live-debug.exe）：
+pip install -e ".[app]"
+pyinstaller packaging/live_debug.spec
+```
+
+---
+
+#### 3. macOS 安装方式
+
+> **暂无**（暂未做系统适配与实测）。
+
+---
+
+#### 4. 其他操作系统安装方式
+
+> **暂无**（暂未做系统适配与实测）。
+
+---
+
+### 软件更新方式
+
+- **软件内置自动更新（推荐）**：
+  - 每次打开 LiveDebug 会自动在后台检查 `RoboMaster-DTS/LiveDebug` 最新版本；已是最新版本时不会弹出任何提示窗口，仅当检测到新版本时弹出更新窗，支持「立即更新 / 暂不更新 / 跳过此版本」。
+  - 也可打开右上角 `⚙ 设置 -> 采集与存储 -> 立即检查更新` 手动触发检测（内置自动兼容旧个人仓库地址升级）。
+- **手动命令行更新**（适用于 Git 克隆用户，含旧仓库迁移至组织仓库）：
+
+```bash
+cd LiveDebug
+git remote set-url origin https://github.com/RoboMaster-DTS/LiveDebug.git
+git pull --ff-only origin main
+```
+
+- **ZIP 解压用户手动更新**：从 [RoboMaster-DTS/LiveDebug Releases](https://github.com/RoboMaster-DTS/LiveDebug/releases) 或仓库主分支重新下载并覆盖解压目录，用户设置保存在系统配置目录中，覆盖更新不会丢失主题与工程偏好。
 
 ---
 
@@ -162,8 +234,9 @@ LiveDebug/
 │   ├── qt_hud.py            # 悬浮毛玻璃变量胶囊、多级展开、拖拽换位
 │   ├── qt_wave.py           # 实时波形画布、中键时间标尺、工具栏
 │   ├── qt_pose.py           # GPU OpenGL FBO + QPainter 3D 姿态画布与配置抽屉
-│   ├── qt_dialogs.py        # 目标配置、变量索引、历史表、毛玻璃设置面板
+│   ├── qt_dialogs.py        # 目标配置、变量索引、历史表、设置与更新弹窗
 │   ├── qt_theme.py          # M3 QSS 样式表、毛玻璃模糊渲染与弹窗管理
+│   ├── updater.py           # 启动自动检查更新、Git / 源码包升级与仓库迁移
 │   └── vendor/              # 内置 pyelftools 与 pylink 回退库及原始许可
 ├── packaging/               # PyInstaller 打包配置 live_debug.spec
 ├── assets/                  # 应用图标与矢量控件资源

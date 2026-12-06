@@ -12,7 +12,7 @@ packages). Both are redistributed under their own licenses (see
 import os
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 _VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
 if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:

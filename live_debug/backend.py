@@ -4,12 +4,274 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import random
+import string
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol, Sequence
+
+JLINK_DOWNLOAD_URL = "https://www.segger.com/downloads/jlink/"
+
+
+def _windows_registry_jlink_dirs(winreg_mod=None) -> list[Path]:
+    """Read SEGGER J-Link InstallPath locations from Windows Registry if present."""
+    if winreg_mod is None:
+        winreg_mod = sys.modules.get("winreg")
+        if winreg_mod is None and (sys.platform.startswith("win") or os.name == "nt"):
+            try:
+                import winreg as winreg_mod  # type: ignore[import-not-found]
+            except ImportError:
+                return []
+    if winreg_mod is None:
+        return []
+
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    hives = [getattr(winreg_mod, "HKEY_LOCAL_MACHINE", None), getattr(winreg_mod, "HKEY_CURRENT_USER", None)]
+    subkeys = (r"SOFTWARE\SEGGER\J-Link", r"SOFTWARE\WOW6432Node\SEGGER\J-Link")
+    views = [0]
+    for flag_name in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
+        flag = getattr(winreg_mod, flag_name, 0)
+        if flag:
+            views.append(flag)
+    key_read = getattr(winreg_mod, "KEY_READ", 0x20019)
+
+    for hive in hives:
+        if hive is None:
+            continue
+        for subkey in subkeys:
+            for view in views:
+                try:
+                    with winreg_mod.OpenKey(hive, subkey, 0, key_read | view) as key:
+                        val, _ = winreg_mod.QueryValueEx(key, "InstallPath")
+                except OSError:
+                    continue
+                if isinstance(val, str) and val.strip():
+                    norm = os.path.normcase(os.path.normpath(val.strip()))
+                    if norm not in seen:
+                        seen.add(norm)
+                        dirs.append(Path(val.strip()))
+    return dirs
+
+
+def find_jlink_library_paths(
+    platform_win: bool | None = None,
+    ptr_bits: int | None = None,
+    env: dict[str, str] | None = None,
+    extra_dirs: Sequence[str | Path] | None = None,
+    winreg_mod=None,
+) -> tuple[list[str], list[str]]:
+    """Discover native J-Link shared library paths sorted by priority.
+
+    Returns ``(matching_paths, mismatched_arch_paths)``.
+    """
+    is_win = (sys.platform.startswith("win") or os.name == "nt") if platform_win is None else platform_win
+    bits = (64 if sys.maxsize > 2**32 else 32) if ptr_bits is None else int(ptr_bits)
+    env_map = os.environ if env is None else env
+
+    matching: list[str] = []
+    mismatched: list[str] = []
+    seen_match: set[str] = set()
+    seen_mismatch: set[str] = set()
+
+    def _add_file(path: Path, is_mismatch: bool = False) -> None:
+        if not path.is_file():
+            return
+        s = str(path)
+        key = os.path.normcase(os.path.abspath(s))
+        if is_mismatch:
+            if key not in seen_mismatch:
+                seen_mismatch.add(key)
+                mismatched.append(s)
+        elif key not in seen_match:
+            seen_match.add(key)
+            matching.append(s)
+
+    if is_win:
+        target_name = "JLink_x64.dll" if bits == 64 else "JLinkARM.dll"
+        other_name = "JLinkARM.dll" if bits == 64 else "JLink_x64.dll"
+
+        def _scan_dir(d: Path) -> None:
+            _add_file(d / target_name, is_mismatch=False)
+            _add_file(d / other_name, is_mismatch=True)
+
+        env_lib = (env_map.get("JLINK_LIB_PATH") or "").strip()
+        if env_lib:
+            p = Path(env_lib)
+            if p.is_file():
+                low = p.name.lower()
+                _add_file(p, is_mismatch=(low == other_name.lower()))
+            elif p.is_dir():
+                _scan_dir(p)
+
+        cand_dirs: list[Path] = []
+        if extra_dirs:
+            cand_dirs.extend(Path(d) for d in extra_dirs)
+        exe_dir = Path(sys.executable).resolve().parent if sys.executable else None
+        if exe_dir is not None:
+            cand_dirs.append(exe_dir)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand_dirs.append(Path(meipass))
+        cand_dirs.append(Path(__file__).resolve().parent.parent)
+        cand_dirs.extend(_windows_registry_jlink_dirs(winreg_mod=winreg_mod))
+
+        for entry in (env_map.get("PATH") or "").split(os.pathsep):
+            if entry.strip():
+                cand_dirs.append(Path(entry.strip().strip('"')))
+
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA"):
+            base = (env_map.get(env_key) or "").strip()
+            if base:
+                bp = Path(base)
+                cand_dirs.extend((bp / "SEGGER", bp / "Programs" / "SEGGER"))
+
+        # Probe drive roots directly when running on Windows without overriding roots.
+        if extra_dirs is None and sys.platform.startswith("win"):
+            for drv in string.ascii_uppercase[2:]:
+                root = Path(f"{drv}:\\")
+                try:
+                    if not root.is_dir():
+                        continue
+                except OSError:
+                    continue
+                for rel in ("SEGGER", r"Program Files\SEGGER", r"Program Files (x86)\SEGGER",
+                            r"Tools\SEGGER", r"Tool\SEGGER"):
+                    cand_dirs.append(root / rel)
+                st_root = root / "ST"
+                try:
+                    if st_root.is_dir():
+                        for ide_dir in st_root.glob("STM32CubeIDE*"):
+                            plug_root = ide_dir / "STM32CubeIDE" / "plugins"
+                            if plug_root.is_dir():
+                                for tool in plug_root.glob(
+                                    "com.st.stm32cube.ide.mcu.externaltools.jlink*/tools/bin"
+                                ):
+                                    cand_dirs.append(tool)
+                except OSError:
+                    pass
+
+        for d in cand_dirs:
+            try:
+                if not d.is_dir():
+                    continue
+            except OSError:
+                continue
+            _scan_dir(d)
+            try:
+                subdirs = sorted(
+                    (sub for sub in d.iterdir() if sub.is_dir() and sub.name.lower().startswith("jlink")),
+                    key=lambda p: p.name.lower(),
+                    reverse=True,
+                )
+                for sub in subdirs:
+                    _scan_dir(sub)
+            except OSError:
+                continue
+        return matching, mismatched
+
+    # Linux / POSIX lookup
+    env_lib = (env_map.get("JLINK_LIB_PATH") or "").strip()
+    if env_lib:
+        p = Path(env_lib)
+        if p.is_file():
+            _add_file(p)
+        elif p.is_dir():
+            for name in ("libjlinkarm.so", "libjlinkarm_x86.so", "libjlinkarm.dylib"):
+                _add_file(p / name)
+    for d in [*(Path(x) for x in (env_map.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if x.strip()),
+              Path("/opt/SEGGER"), Path("/usr/local/lib"), Path("/usr/lib")]:
+        if not d.is_dir():
+            continue
+        if d.name == "SEGGER":
+            for sub in sorted(d.glob("JLink*"), reverse=True):
+                if sub.is_dir():
+                    for cand in sorted(sub.glob("libjlinkarm*.so*")):
+                        if bits == 64 and "_x86" in cand.name:
+                            _add_file(cand, is_mismatch=True)
+                        else:
+                            _add_file(cand)
+        else:
+            for cand in sorted(d.glob("libjlinkarm*")):
+                if cand.is_file():
+                    _add_file(cand)
+    return matching, mismatched
+
+
+def _format_missing_jlink_error(
+    exc: BaseException | None,
+    mismatched_paths: Sequence[str],
+    ptr_bits: int,
+    platform_win: bool,
+) -> str:
+    """Format an actionable Chinese setup diagnostic when J-Link DLL/SO cannot be loaded."""
+    if platform_win:
+        want_dll = "JLink_x64.dll" if ptr_bits == 64 else "JLinkARM.dll"
+        other_arch = "32 位" if ptr_bits == 64 else "64 位"
+        lines = [
+            f"未找到可用的 SEGGER J-Link 驱动库（当前为 {ptr_bits} 位 Python，需要 {want_dll}）。",
+        ]
+        if mismatched_paths:
+            lines.append(
+                f"检测到 {other_arch} J-Link 库 ({mismatched_paths[0]})，"
+                f"与当前 {ptr_bits} 位运行环境架构不匹配。"
+            )
+        lines.extend([
+            "解决方法：",
+            f"1. 前往 {JLINK_DOWNLOAD_URL} 安装 Windows 版 SEGGER J-Link 软件包（请勾选 {ptr_bits} 位组件）；",
+            f"2. 若已安装但安装在自定义目录，请将 {want_dll} 所在目录加入系统环境变量 PATH 或设置 JLINK_LIB_PATH。",
+        ])
+    else:
+        lines = [
+            "未找到可用的 SEGGER J-Link 驱动库（libjlinkarm.so）。",
+            "解决方法：",
+            f"1. 前往 {JLINK_DOWNLOAD_URL} 安装 Linux 版 SEGGER J-Link 软件包（默认安装至 /opt/SEGGER/JLink）；",
+            "2. 或设置环境变量 JLINK_LIB_PATH 指向 libjlinkarm.so 文件路径。",
+        ]
+    if exc is not None:
+        lines.append(f"原始错误: {exc}")
+    return "\n".join(lines)
+
+
+def _open_pylink_instance(pylink_mod):
+    """Instantiate pylink.JLink, falling back across custom/registry library paths."""
+    try:
+        return pylink_mod.JLink()
+    except (TypeError, OSError) as first_exc:
+        last_exc: BaseException = first_exc
+
+    is_win = sys.platform.startswith("win") or os.name == "nt"
+    bits = 64 if sys.maxsize > 2**32 else 32
+    matching, mismatched = find_jlink_library_paths(platform_win=is_win, ptr_bits=bits)
+    if not matching:
+        try:
+            lib_cls = getattr(pylink_mod, "Library", None)
+            if lib_cls is not None:
+                if is_win:
+                    matching.extend(lib_cls.find_library_windows())
+                elif sys.platform.startswith("linux"):
+                    matching.extend(lib_cls.find_library_linux())
+        except Exception:  # noqa: BLE001
+            pass
+
+    for path in matching:
+        try:
+            if is_win and hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(str(Path(path).parent))
+                except OSError:
+                    pass
+            lib = pylink_mod.Library(dllpath=path)
+            return pylink_mod.JLink(lib=lib)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+
+    raise RuntimeError(_format_missing_jlink_error(last_exc, mismatched, bits, is_win)) from last_exc
 
 _FMT = {
     "u8": "B",
@@ -487,7 +749,7 @@ class JLinkBackend:
         import pylink
 
         with self._io_lock:
-            self._jlink = pylink.JLink()
+            self._jlink = _open_pylink_instance(pylink)
             try:
                 self._jlink.open()
             except Exception as exc:

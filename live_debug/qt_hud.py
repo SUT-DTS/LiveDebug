@@ -30,6 +30,7 @@ from .backend import Var, format_values
 from .core import WatchItem, children_of, expandable, type_label
 from .elfsyms import format_bytes
 from .qt_theme import (
+    MONO_FONT_FALLBACK_CSS,
     add_themed_submenu,
     choose_color_qt,
     hex_to_rgba,
@@ -173,7 +174,7 @@ class WatchRowWidget(QFrame):
         self.val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.val_lbl.setFixedWidth(84)
         self.val_lbl.setStyleSheet(
-            "font-family: 'JetBrains Mono', 'Ubuntu Mono', 'Noto Sans Mono CJK SC', monospace;"
+            f"font-family: {MONO_FONT_FALLBACK_CSS};"
             "font-weight: 600; font-size: 9pt;"
         )
         lay.addWidget(self.val_lbl)

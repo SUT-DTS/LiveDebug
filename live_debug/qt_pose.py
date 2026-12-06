@@ -73,6 +73,7 @@ from .core import (
     _config_path,
     _fnum,
     _fmt_y,
+    default_ui_font_family,
     euler_ryp_to_matrix,
     quat_to_matrix,
 )
@@ -82,6 +83,7 @@ from .qt_theme import (
     ask_open_file,
     choose_color_qt,
     is_frosted_grab,
+    mono_font,
     paint_canvas_backdrop,
     prepare_canvas_frame_pix,
 )
@@ -223,18 +225,23 @@ class _GLMeshRenderer:
         if self._ready is not None:
             return self._ready
         try:
-            fmt = QSurfaceFormat()
-            fmt.setVersion(3, 3)
-            fmt.setProfile(QSurfaceFormat.CoreProfile)
-            ctx = QOpenGLContext()
-            ctx.setFormat(fmt)
-            if not ctx.create():
-                self._ready = False
-                return False
-            surf = QOffscreenSurface()
-            surf.setFormat(ctx.format())
-            surf.create()
-            if not surf.isValid() or not ctx.makeCurrent(surf):
+            ctx = None
+            surf = None
+            for prof in (QSurfaceFormat.CoreProfile, QSurfaceFormat.CompatibilityProfile):
+                fmt = QSurfaceFormat()
+                fmt.setVersion(3, 3)
+                fmt.setProfile(prof)
+                c = QOpenGLContext()
+                c.setFormat(fmt)
+                if not c.create():
+                    continue
+                s = QOffscreenSurface()
+                s.setFormat(c.format())
+                s.create()
+                if s.isValid() and c.makeCurrent(s):
+                    ctx, surf = c, s
+                    break
+            if ctx is None or surf is None:
                 self._ready = False
                 return False
             try:
@@ -469,8 +476,8 @@ class PoseCanvasWidget(QWidget):
         self._fps_n = 0
         self._gl = _GLMeshRenderer()
         self._sphere_geom_cache: dict[int, tuple] = {}
-        self._font_axis = QFont("JetBrains Mono", 9, QFont.Bold)
-        self._font_tick = QFont("JetBrains Mono", 7)
+        self._font_axis = mono_font(9, QFont.Bold)
+        self._font_tick = mono_font(7)
         self._font_info: tuple[str, QFont] | None = None
 
     def _get_sphere_geom(self, img_sz: int):
@@ -1044,7 +1051,7 @@ class PoseCanvasWidget(QWidget):
             info += " · 已暂停"
         if self._pv._mesh_pending:
             info += f" · 模型加载中 ({len(self._pv._mesh_pending)})…"
-        fam = str(cfg.get("font_family", "Noto Sans CJK SC"))
+        fam = str(cfg.get("font_family") or default_ui_font_family())
         if self._font_info is None or self._font_info[0] != fam:
             self._font_info = (fam, QFont(fam, 9))
         p.setPen(muted)
@@ -1821,15 +1828,26 @@ class PoseView(QWidget):
 
         if key not in self._mesh_pending:
             self._mesh_pending.add(key)
-            if self._mesh_pool is None:
-                self._mesh_pool = ProcessPoolExecutor(
-                    max_workers=min(3, max(1, (os.cpu_count() or 2) // 2)),
-                    mp_context=mp.get_context("spawn"),
-                )
-            fut = self._mesh_pool.submit(build_mesh_cache_file, path, str(cpath), max_tris)
-            self._mesh_futures[key] = (path, cpath, fut)
-            if not self._mesh_poll_timer.isActive():
-                self._mesh_poll_timer.start()
+            try:
+                if self._mesh_pool is None:
+                    self._mesh_pool = ProcessPoolExecutor(
+                        max_workers=min(3, max(1, (os.cpu_count() or 2) // 2)),
+                        mp_context=mp.get_context("spawn"),
+                    )
+                fut = self._mesh_pool.submit(build_mesh_cache_file, path, str(cpath), max_tris)
+                self._mesh_futures[key] = (path, cpath, fut)
+                if not self._mesh_poll_timer.isActive():
+                    self._mesh_poll_timer.start()
+            except Exception:  # noqa: BLE001
+                self._mesh_pending.discard(key)
+                try:
+                    build_mesh_cache_file(path, str(cpath), max_tris)
+                    mesh = self._load_cached_mesh_npz(cpath)
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"模型载入失败 {Path(path).name}: {exc}", "error")
+                    mesh = None
+                self._mesh_cache[key] = mesh
+                return mesh
         return None
 
     def _solve_obj(self, d: dict):

@@ -12,6 +12,8 @@ import numpy as np
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import (
     QColor,
+    QFont,
+    QFontDatabase,
     QIcon,
     QImage,
     QImageReader,
@@ -36,11 +38,74 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTreeView,
     QVBoxLayout,
     QWidget,
 )
+
+UI_FONT_FALLBACK_CSS = (
+    '"Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", "Roboto", sans-serif'
+)
+MONO_FONT_FALLBACK_CSS = (
+    '"JetBrains Mono", "Cascadia Mono", "Consolas", "Ubuntu Mono", "Noto Sans Mono CJK SC", monospace'
+)
+
+_MONO_FAMILY_CACHE: str | None = None
+
+
+def preferred_mono_family() -> str:
+    """Resolve an available monospace font family across Windows and Linux."""
+    global _MONO_FAMILY_CACHE
+    if _MONO_FAMILY_CACHE is not None:
+        return _MONO_FAMILY_CACHE
+    cands = (
+        ("JetBrains Mono", "Cascadia Mono", "Consolas", "Courier New")
+        if os.name == "nt"
+        else ("JetBrains Mono", "Ubuntu Mono", "Noto Sans Mono CJK SC", "DejaVu Sans Mono")
+    )
+    try:
+        fams = set(QFontDatabase.families())
+        for c in cands:
+            if c in fams:
+                _MONO_FAMILY_CACHE = c
+                return c
+    except Exception:  # noqa: BLE001
+        pass
+    _MONO_FAMILY_CACHE = cands[0]
+    return _MONO_FAMILY_CACHE
+
+
+def mono_font(point_size: int, weight: int = QFont.Normal) -> QFont:
+    """Create a monospace QFont with crisp Windows/Linux fallback hints."""
+    f = QFont(preferred_mono_family(), point_size, weight)
+    f.setStyleHint(QFont.Monospace)
+    return f
+
+
+def show_message_box(parent: QWidget | None, kind: str, title: str, text: str) -> int:
+    """Show a non-clipping QMessageBox with word-wrap and minimum width."""
+    icon_map = {
+        "critical": QMessageBox.Critical,
+        "warning": QMessageBox.Warning,
+        "information": QMessageBox.Information,
+        "question": QMessageBox.Question,
+    }
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setIcon(icon_map.get(kind, QMessageBox.Information))
+    box.setTextFormat(Qt.PlainText)
+    box.setText(text)
+    box.setMinimumWidth(440)
+    lbl = box.findChild(QLabel, "qt_msgbox_label")
+    if lbl is not None:
+        lbl.setWordWrap(True)
+        lbl.setMinimumWidth(380)
+        lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    box.adjustSize()
+    return box.exec()
 
 # Material Design 3 harmonic 80/40 swatches
 PRESET_COLORS = [
@@ -1037,7 +1102,7 @@ def style_menu(menu: QMenu, cfg: dict) -> None:
 
 def build_qss(cfg: dict) -> str:
     """Build global Material Design 3 Qt Style Sheet from cfg dictionary."""
-    fam = cfg.get("font_family", "Noto Sans CJK SC")
+    fam = cfg.get("font_family") or ("Microsoft YaHei UI" if os.name == "nt" else "Noto Sans CJK SC")
     sz = int(cfg.get("font_size", 10))
     log_sz = int(cfg.get("log_size", 9))
     is_dark = cfg.get("theme", "dark") == "dark"
@@ -1069,7 +1134,7 @@ def build_qss(cfg: dict) -> str:
 
     return f"""
     * {{
-        font-family: "{fam}", "Noto Sans CJK SC", "Roboto", sans-serif;
+        font-family: "{fam}", {UI_FONT_FALLBACK_CSS};
         font-size: {sz}pt;
         color: {fg};
     }}
@@ -1401,7 +1466,7 @@ def build_qss(cfg: dict) -> str:
         background-color: {pb};
         border: none;
         border-radius: 10px;
-        font-family: "JetBrains Mono", "Ubuntu Mono", "Noto Sans Mono CJK SC", monospace;
+        font-family: {MONO_FONT_FALLBACK_CSS};
         font-size: {log_sz}pt;
     }}
     QMenu {{

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
+import threading
+
 import numpy as np
 
 from pathlib import Path
@@ -26,7 +28,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSlider,
@@ -49,6 +50,7 @@ from .core import (
     WatchItem,
     _fmt_y,
     children_of,
+    default_ui_font_family,
     expandable,
     extract_interval_xy,
     fit_interval_curve,
@@ -60,14 +62,18 @@ from .core import (
 from .qt_hud import populate_pose_submenu
 from .qt_plots import compute_fft_auto_range, compute_fft_spectrum, extract_significant_peaks
 from .qt_theme import (
+    MONO_FONT_FALLBACK_CSS,
     ask_open_file,
     hex_to_rgba,
     invalidate_backdrop_caches,
     make_themed_menu,
+    mono_font,
     paint_canvas_backdrop,
     paint_desktop_backdrop,
     paint_frosted_glass,
+    show_message_box,
 )
+from .updater import UpdateApplyResult, UpdateInfo, apply_update
 
 
 def _make_rate_spins(init_ms: float, min_w: int | None = None) -> tuple[QDoubleSpinBox, QDoubleSpinBox, QHBoxLayout]:
@@ -500,7 +506,7 @@ class SymbolPaletteDialog(QDialog):
             self._on_add_watch(var)
             self.man_edit.clear()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "添加失败", str(exc))
+            show_message_box(self, "warning", "添加失败", str(exc))
 
 
 class _HistoryTableModel(QAbstractTableModel):
@@ -755,16 +761,18 @@ class SettingsDialog(QDialog):
     """Frosted-glass M3 Settings dialog with curated UI themes & capture preferences."""
 
     def __init__(self, parent: QWidget, cfg: dict, on_apply: Callable[[], None],
-                 log_fn: Callable[[str, str], None]) -> None:
+                 log_fn: Callable[[str, str], None],
+                 on_check_update: Callable[[], None] | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置")
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setObjectName("settingsCard")
-        self.resize(620, 590)
+        self.resize(620, 610)
         self.cfg = cfg
         self._on_apply = on_apply
         self._log = log_fn
+        self._on_check_update = on_check_update
         self._drag_offset = None
 
         cur_tid = str(cfg.get("theme_id") or cfg.get("theme") or "dark")
@@ -941,6 +949,22 @@ class SettingsDialog(QDialog):
         self.csv_prec_spin.setMinimumWidth(140)
         self.csv_prec_spin.setValue(int(cfg.get("csv_precision", 9)))
         f2.addRow("CSV 小数精度", self.csv_prec_spin)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(10)
+        self.auto_upd_chk = QCheckBox("启动时自动检查最新版本")
+        self.auto_upd_chk.setChecked(bool(cfg.get("auto_check_update", True)))
+        upd_row.addWidget(self.auto_upd_chk)
+        upd_row.addStretch(1)
+        self.check_upd_btn = QPushButton("立即检查更新")
+        self.check_upd_btn.setObjectName("ghost")
+        self.check_upd_btn.setAutoDefault(False)
+        if self._on_check_update is not None:
+            self.check_upd_btn.clicked.connect(self._on_check_update)
+        else:
+            self.check_upd_btn.setEnabled(False)
+        upd_row.addWidget(self.check_upd_btn)
+        f2.addRow("版本更新", upd_row)
 
         # Tab 3: Custom Main Desktop Background (image, fit, blur, opacity, dim, window translucency)
         tab_bg = QWidget()
@@ -1130,6 +1154,7 @@ class SettingsDialog(QDialog):
         self.cfg["archive"] = self.archive_chk.isChecked()
         self.cfg["csv_mode"] = str(self.csv_mode_cb.currentData() or "raw")
         self.cfg["csv_precision"] = self.csv_prec_spin.value()
+        self.cfg["auto_check_update"] = self.auto_upd_chk.isChecked()
         self._write_bg_cfg()
         invalidate_backdrop_caches()
         self._on_apply()
@@ -1229,7 +1254,7 @@ class SettingsDialog(QDialog):
 
     def _reset(self) -> None:
         self._theme_id = "dark"
-        self.fam_cb.setCurrentText("Noto Sans CJK SC")
+        self.fam_cb.setCurrentText(default_ui_font_family(set(QFontDatabase.families())))
         self.size_spin.setValue(10)
         self.log_spin.setValue(9)
         self.wave_style_cb.setCurrentText("阶跃")
@@ -1243,6 +1268,7 @@ class SettingsDialog(QDialog):
         self.archive_chk.setChecked(False)
         self.csv_mode_cb.setCurrentIndex(0)
         self.csv_prec_spin.setValue(9)
+        self.auto_upd_chk.setChecked(True)
         self._bg_image_path = ""
         self.bg_path_edit.clear()
         self.bg_fit_cb.setCurrentIndex(0)
@@ -1330,7 +1356,7 @@ class CurveFitDialog(QDialog):
 
         self._interval_lbl = QLabel("")
         self._interval_lbl.setObjectName("muted")
-        self._interval_lbl.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9pt;")
+        self._interval_lbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt;")
         lay.addWidget(self._interval_lbl)
 
         # Target variable + fitting method selection
@@ -1410,13 +1436,13 @@ class CurveFitDialog(QDialog):
 
         self.metrics_lbl = QLabel("等待执行拟合…")
         self.metrics_lbl.setWordWrap(True)
-        self.metrics_lbl.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9pt; font-weight: 600;")
+        self.metrics_lbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt; font-weight: 600;")
         rc_lay.addWidget(self.metrics_lbl)
 
         self.formula_t_edit = QLineEdit()
         self.formula_t_edit.setReadOnly(True)
         self.formula_t_edit.setPlaceholderText("相对于时间 t 的函数 y(t) = ...")
-        self.formula_t_edit.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9.5pt; font-weight: 700;")
+        self.formula_t_edit.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9.5pt; font-weight: 700;")
         row_ft = QHBoxLayout()
         row_ft.setSpacing(6)
         row_ft.addWidget(QLabel("函数 y(t):"))
@@ -1430,7 +1456,7 @@ class CurveFitDialog(QDialog):
         self.formula_tau_edit = QLineEdit()
         self.formula_tau_edit.setReadOnly(True)
         self.formula_tau_edit.setPlaceholderText("相对时间简写 y(τ) = ...")
-        self.formula_tau_edit.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9pt;")
+        self.formula_tau_edit.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt;")
         self._tau_row_w = QWidget()
         row_tau = QHBoxLayout(self._tau_row_w)
         row_tau.setContentsMargins(0, 0, 0, 0)
@@ -1446,7 +1472,7 @@ class CurveFitDialog(QDialog):
         self.code_edit = QLineEdit()
         self.code_edit.setReadOnly(True)
         self.code_edit.setPlaceholderText("Python / C 数学表达式…")
-        self.code_edit.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9pt;")
+        self.code_edit.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt;")
         row_code = QHBoxLayout()
         row_code.setSpacing(6)
         row_code.addWidget(QLabel("代码式:"))
@@ -1462,7 +1488,7 @@ class CurveFitDialog(QDialog):
         self.params_detail.setMinimumHeight(96)
         self.params_detail.setMaximumHeight(118)
         self.params_detail.setPlaceholderText("拟合参数与误差详情…")
-        self.params_detail.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 8.5pt;")
+        self.params_detail.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt;")
         rc_lay.addWidget(self.params_detail)
 
         lay.addWidget(self.res_card, 1)
@@ -1619,7 +1645,7 @@ class CurveFitDialog(QDialog):
         self.res_card.setStyleSheet(css)
         self.params_detail.setStyleSheet(
             f"QPlainTextEdit {{ background-color: {in_bg}; color: {fg}; border: 1px solid {border}; "
-            f"border-radius: 8px; padding: 6px; font-family: 'JetBrains Mono', monospace; font-size: 8.5pt; }}"
+            f"border-radius: 8px; padding: 6px; font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt; }}"
         )
 
     def set_method(self, method: str) -> None:
@@ -1935,7 +1961,7 @@ class _IntervalSpectrumCanvas(QWidget):
             p.drawLine(QPointF(xx, top), QPointF(xx, h - bot))
         p.drawRect(left, top, int(xw), int(yh))
 
-        axis_font = QFont("JetBrains Mono", 8)
+        axis_font = mono_font(8)
         p.setFont(axis_font)
         p.setPen(muted_col)
         for i in range(5):
@@ -2023,7 +2049,7 @@ class IntervalSpectrumDialog(QDialog):
 
         self._interval_lbl = QLabel("")
         self._interval_lbl.setObjectName("muted")
-        self._interval_lbl.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 9pt;")
+        self._interval_lbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt;")
         lay.addWidget(self._interval_lbl)
 
         self.ctrl_card = QFrame()
@@ -2125,7 +2151,7 @@ class IntervalSpectrumDialog(QDialog):
 
         self.summary_lbl = QLabel("等待计算频谱…")
         self.summary_lbl.setWordWrap(True)
-        self.summary_lbl.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 8.8pt; font-weight: 600;")
+        self.summary_lbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.8pt; font-weight: 600;")
         tb_lay.addWidget(self.summary_lbl)
 
         self._peaks_model = _IntervalPeaksModel(self)
@@ -2306,3 +2332,207 @@ class IntervalSpectrumDialog(QDialog):
             cb.setText("\n".join(lines))
         self.copy_btn.setText("✓ 已复制")
         QTimer.singleShot(1200, lambda b=self.copy_btn: b.setText("复制峰值结果"))
+
+
+class UpdateDialog(QDialog):
+    """Interactive M3 prompt shown only when a newer LiveDebug version is available."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        cfg: dict,
+        info: UpdateInfo,
+        on_apply_fn: Callable[[UpdateInfo], UpdateApplyResult] = apply_update,
+        on_restart_fn: Callable[[], None] | None = None,
+        on_skip_fn: Callable[[UpdateInfo], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("发现新版本")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("updateCard")
+        self.setModal(True)
+        self.resize(540, 390)
+        self.setMinimumSize(460, 320)
+
+        self.cfg = cfg
+        self.info = info
+        self.action = "later"
+        self._on_apply_fn = on_apply_fn
+        self._on_restart_fn = on_restart_fn
+        self._on_skip_fn = on_skip_fn
+        self._drag_offset = None
+        self._apply_res: UpdateApplyResult | None = None
+        self._apply_done = False
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(60)
+        self._poll_timer.timeout.connect(self._poll_apply_worker)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 18)
+        lay.setSpacing(12)
+
+        # Header
+        hdr = QWidget()
+        hdr.setStyleSheet("background: transparent;")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        title_lbl = QLabel("发现新版本 · Live Debug")
+        title_lbl.setObjectName("section")
+        cls_btn = QPushButton("✕")
+        cls_btn.setObjectName("ghost")
+        cls_btn.setFixedSize(26, 26)
+        cls_btn.setStyleSheet("padding: 0px; border-radius: 13px;")
+        cls_btn.setAutoDefault(False)
+        cls_btn.clicked.connect(self.on_later)
+        hl.addWidget(title_lbl)
+        hl.addStretch(1)
+        hl.addWidget(cls_btn)
+        lay.addWidget(hdr)
+
+        cur_txt = f"v{info.current_version}"
+        if info.current_commit:
+            cur_txt += f" ({info.current_commit})"
+        new_txt = f"v{info.latest_version}" if info.latest_version else "最新版本"
+        if info.latest_commit:
+            new_txt += f" ({info.latest_commit})"
+        mode_map = {"git": "Git 仓库", "source_zip": "源码包", "frozen": "安装包/可执行文件"}
+        mode_txt = mode_map.get(info.install_mode, info.install_mode)
+
+        ver_lbl = QLabel(f"当前版本：{cur_txt}   →   最新版本：{new_txt}")
+        ver_lbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-weight: 700; font-size: 9.5pt;")
+        ver_lbl.setWordWrap(True)
+        lay.addWidget(ver_lbl)
+
+        sub_hint = f"安装方式：{mode_txt}"
+        if info.commits_behind > 0 and info.install_mode == "git":
+            sub_hint += f" · 领先 {info.commits_behind} 个新提交"
+        meta_lbl = QLabel(sub_hint)
+        meta_lbl.setObjectName("muted")
+        lay.addWidget(meta_lbl)
+
+        self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setReadOnly(True)
+        self.notes_edit.setPlainText(info.release_notes or "包含功能改进与系统兼容性优化。")
+        lay.addWidget(self.notes_edit, 1)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setObjectName("muted")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setVisible(False)
+        lay.addWidget(self.status_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.skip_btn = QPushButton("跳过此版本")
+        self.skip_btn.setObjectName("ghost")
+        self.skip_btn.setAutoDefault(False)
+        self.skip_btn.clicked.connect(self.on_skip)
+
+        self.later_btn = QPushButton("暂不更新")
+        self.later_btn.setObjectName("ghost")
+        self.later_btn.setAutoDefault(False)
+        self.later_btn.clicked.connect(self.on_later)
+
+        self.update_btn = QPushButton("前往下载" if info.install_mode == "frozen" else "立即更新")
+        self.update_btn.setObjectName("primary")
+        self.update_btn.setAutoDefault(False)
+        self.update_btn.clicked.connect(self.on_update)
+
+        btns.addWidget(self.skip_btn)
+        btns.addStretch(1)
+        btns.addWidget(self.later_btn)
+        btns.addWidget(self.update_btn)
+        lay.addLayout(btns)
+        self.sync_theme()
+
+    def sync_theme(self) -> None:
+        is_dark = self.cfg.get("theme", "dark") == "dark"
+        in_bg = self.cfg.get("plot_bg", "#101420" if is_dark else "#CBD2DF")
+        fg = self.cfg.get("fg", "#E2E6F2" if is_dark else "#181C26")
+        bd = hex_to_rgba(self.cfg.get("border", "#3E4761"), 120)
+        self.notes_edit.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {in_bg}; color: {fg}; border: 1px solid {bd}; "
+            f"border-radius: 10px; padding: 8px; font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt; }}"
+        )
+        self.update()
+
+    def on_skip(self) -> None:
+        self.action = "skip"
+        if self._on_skip_fn is not None:
+            self._on_skip_fn(self.info)
+        self.reject()
+
+    def on_later(self) -> None:
+        self.action = "later"
+        self.reject()
+
+    def on_update(self) -> None:
+        self.skip_btn.setEnabled(False)
+        self.later_btn.setEnabled(False)
+        self.update_btn.setEnabled(False)
+        self.status_lbl.setVisible(True)
+        self.status_lbl.setText("正在获取更新并应用，请稍候…")
+        self._apply_done = False
+        self._apply_res = None
+
+        def _worker() -> None:
+            res = self._on_apply_fn(self.info)
+            self._apply_res = res
+            self._apply_done = True
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._poll_timer.start()
+
+    def _poll_apply_worker(self) -> None:
+        if not self._apply_done or self._apply_res is None:
+            return
+        self._poll_timer.stop()
+        res = self._apply_res
+        if res.success:
+            self.action = "updated"
+            self.status_lbl.setText(res.message or "更新成功")
+            if res.needs_restart:
+                self.accept()
+                if self._on_restart_fn is not None:
+                    self._on_restart_fn()
+            else:
+                self.accept()
+            return
+
+        self.skip_btn.setEnabled(True)
+        self.later_btn.setEnabled(True)
+        self.update_btn.setEnabled(True)
+        self.status_lbl.setText(res.error or "更新失败")
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        paint_frosted_glass(
+            self,
+            p,
+            backdrop=self.parentWidget(),
+            cfg=self.cfg,
+            radius=18.0,
+            round_right=True,
+            use_cache=True,
+        )
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and event.position().y() <= 46:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._poll_timer.stop()
+        super().closeEvent(event)

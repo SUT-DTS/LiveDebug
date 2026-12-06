@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,7 +218,7 @@ _CFG_KEYS = (
     "animations", "wave_line_width", "wave_style", "wave_subplots", "wave_normalize",
     "workspace_windows", "presets", "active_preset",
     "default_poll_ms", "default_speed_khz", "default_wave_hz", "csv_precision",
-    "csv_mode", "jlink_hss",
+    "csv_mode", "jlink_hss", "auto_check_update", "skipped_update_version",
 )
 
 HIST_LIMIT = 20000
@@ -241,9 +242,45 @@ _VAL_NP_DTYPE = {
 }
 
 
-def _config_path() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "live_debug" / "config.json"
+def default_ui_font_family(available_families: set[str] | None = None,
+                           os_name: str | None = None) -> str:
+    """Return the preferred UI font family for the host platform."""
+    cur_os = os.name if os_name is None else os_name
+    if cur_os == "nt":
+        candidates = (
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "Segoe UI",
+            "Noto Sans CJK SC",
+            "SimHei",
+            "Arial",
+        )
+    else:
+        candidates = (
+            "Noto Sans CJK SC",
+            "PingFang SC",
+            "WenQuanYi Micro Hei",
+            "Inter",
+            "Ubuntu",
+            "DejaVu Sans",
+        )
+    if available_families:
+        for cand in candidates:
+            if cand in available_families:
+                return cand
+    return candidates[0]
+
+
+def _config_path(platform_nt: bool | None = None) -> Path:
+    is_nt = (os.name == "nt") if platform_nt is None else platform_nt
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "live_debug" / "config.json"
+    legacy = Path.home() / ".config" / "live_debug" / "config.json"
+    if is_nt and not legacy.is_file():
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / "live_debug" / "config.json"
+    return legacy
 
 
 def load_config() -> dict:
@@ -275,14 +312,12 @@ def save_config(cfg: dict) -> None:
 
 
 def build_initial_config(available_families: set[str] | None = None,
-                         default_family: str = "Noto Sans CJK SC") -> dict:
+                         default_family: str = "") -> dict:
     """Build merged runtime configuration with cfg_version migration."""
-    fams = available_families or set()
-    if fams and default_family not in fams:
-        for cand in ("Noto Sans CJK SC", "Inter", "Ubuntu", "DejaVu Sans"):
-            if cand in fams:
-                default_family = cand
-                break
+    if not default_family:
+        default_family = default_ui_font_family(available_families)
+    elif available_families and default_family not in available_families:
+        default_family = default_ui_font_family(available_families)
     cfg = dict(DARK_THEME)
     cfg.update({
         "font_family": default_family,
@@ -305,6 +340,8 @@ def build_initial_config(available_families: set[str] | None = None,
         "csv_precision": 9,
         "csv_mode": "raw",
         "jlink_hss": True,
+        "auto_check_update": True,
+        "skipped_update_version": "",
         "pose_follow_idx": -1,
         "pose_follow_rot": False,
         "hud_x": -1,
@@ -324,7 +361,8 @@ def build_initial_config(available_families: set[str] | None = None,
                 "trail_seconds",
                 "animations", "wave_line_width", "wave_style",
                 "default_poll_ms", "default_speed_khz", "default_wave_hz", "csv_precision",
-                "csv_mode", "jlink_hss", "bg_image_path", "bg_fit", "bg_blur", "bg_opacity",
+                "csv_mode", "jlink_hss", "auto_check_update", "skipped_update_version",
+                "bg_image_path", "bg_fit", "bg_blur", "bg_opacity",
                 "bg_dim", "bg_win_opacity")
         for k in list(saved):
             if k not in keep:
@@ -337,6 +375,7 @@ def build_initial_config(available_families: set[str] | None = None,
         cfg.update(THEME_PRESETS[tid][1])
     elif saved.get("theme") == "light":
         cfg.update(LIGHT_THEME)
+    fams = available_families or set()
     for k, v in saved.items():
         if k == "font_family" and fams and v not in fams:
             continue
@@ -349,8 +388,11 @@ def build_initial_config(available_families: set[str] | None = None,
                 v = max(10.0, min(600.0, float(v)))
             except (TypeError, ValueError):
                 continue
-        elif k in ("archive", "animations", "pose_follow_rot", "jlink_hss", "wave_normalize"):
+        elif k in ("archive", "animations", "pose_follow_rot", "jlink_hss",
+                   "wave_normalize", "auto_check_update"):
             v = bool(v)
+        elif k == "skipped_update_version":
+            v = str(v or "")
         elif k == "wave_subplots":
             try:
                 v = max(1, min(4, int(v)))

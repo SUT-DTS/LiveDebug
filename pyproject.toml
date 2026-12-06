@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "live-debug"
-version = "0.2.0"
+version = "0.2.1"
 description = "J-Link live variable debugger with waveforms and 3D pose view (Ozone-like, no firmware changes)"
 readme = "README.md"
 requires-python = ">=3.9"
