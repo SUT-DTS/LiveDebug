@@ -397,5 +397,48 @@ class TestWindowsAdaptationAndUI(unittest.TestCase):
         self.assertGreaterEqual(seen["lbl_min_w"], 360)
 
 
+class TestInstallWizard(unittest.TestCase):
+    def test_custom_directory_install_and_artifacts(self) -> None:
+        import install_wizard
+
+        self.assertIn("LiveDebug", str(install_wizard.default_install_dir("posix")))
+        with patch("install_wizard.os.path.isdir", return_value=True):
+            self.assertEqual(str(install_wizard.default_install_dir("nt")), "D:\\LiveDebug")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "CustomPath" / "MyLiveDebug"
+            xdg_data = root / "xdg_data"
+            with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg_data)}):
+                res = install_wizard.install_to_directory(
+                    target,
+                    use_venv=False,
+                    install_jlink=False,
+                    create_desktop=True,
+                    log_cb=lambda _m: None,
+                )
+            self.assertTrue(res.success, msg=res.error)
+            self.assertTrue((target / "main.py").is_file())
+            self.assertTrue((target / "live_debug" / "updater.py").is_file())
+            self.assertTrue((target / "assets" / "icon.ico").is_file())
+            self.assertIsNotNone(res.launcher_path)
+            self.assertTrue(res.launcher_path.is_file())
+            self.assertIsNotNone(res.uninstall_path)
+            self.assertTrue(res.uninstall_path.is_file())
+            self.assertIsNotNone(res.desktop_entry)
+            self.assertTrue(res.desktop_entry.is_file())
+            desktop_txt = res.desktop_entry.read_text(encoding="utf-8")
+            self.assertIn(str(target), desktop_txt)
+
+    def test_windows_installer_assets_encoding(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        ps1 = (root / "installer" / "Install-LiveDebug.ps1").read_bytes()
+        iss = (root / "packaging" / "windows_installer.iss").read_bytes()
+        self.assertTrue(ps1.startswith(b"\xef\xbb\xbf"), "Install-LiveDebug.ps1 requires UTF-8 BOM for PS 5.1")
+        self.assertTrue(iss.startswith(b"\xef\xbb\xbf"), "windows_installer.iss requires UTF-8 BOM")
+        self.assertTrue((root / "Install-LiveDebug.bat").is_file())
+        self.assertTrue((root / "packaging" / "release-windows.yml.example").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

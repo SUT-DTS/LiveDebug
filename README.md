@@ -76,19 +76,97 @@
 
 ### 各系统安装与运行方式
 
-| 操作系统 | 适配状态 | 说明 |
+| 操作系统 | 适配状态 | 支持的安装方式 |
 | :--- | :--- | :--- |
-| **Linux (x86_64 / ARM64)** | 已适配 | Python 3.9+，支持源码安装、桌面图标与 PyInstaller 打包 |
-| **Windows 10 / 11 (64 位)** | 已适配 | 64 位 Python 3.9+ + Windows 版 SEGGER J-Link 驱动，支持源码运行与 `.exe` 打包 |
-| **macOS (Apple Silicon / Intel)** | 暂无 | 暂未做适配 |
-| **其他系统（FreeBSD 等）** | 暂无 | 暂未做适配 |
+| **Linux (x86_64 / ARM64)** | 已适配 | 图形/终端安装向导（可选安装路径）、Git 源码 `pip` 安装、应用菜单与单文件打包 |
+| **Windows 10 / 11 (64 位)** | 已适配 | 零依赖图形安装向导（可选安装路径）、通用安装向导、免 Git ZIP / Git 安装及 Inno Setup 打包脚本 |
+| **macOS (Apple Silicon / Intel)** | 暂无 | **暂无**（暂未做适配） |
+| **其他系统（FreeBSD 等）** | 暂无 | **暂无**（暂未做适配） |
 
 ---
 
-#### 1. Linux 安装方式
+#### 1. Windows（Windows 10 / 11）安装方式
 
-1. **安装系统驱动**：前往 SEGGER 官网下载并安装 [J-Link Software Pack (Linux)](https://www.segger.com/downloads/jlink/)（`.deb` / `.rpm` / `.tgz`，安装包会自动配置 `/opt/SEGGER/JLink` 与 USB udev 规则）。
-2. **克隆并安装依赖**：
+> **真机连接必备驱动**：连接 J-Link 硬件前，请先安装 Windows (64-bit / x64) 版 [SEGGER J-Link Software Pack](https://www.segger.com/downloads/jlink/)。仅安装 Python 包不包含 SEGGER 原生 `JLink_x64.dll`；若安装到自定义盘符（如 `D:\SEGGER`）或仅装有 STM32CubeIDE，程序会自动搜索注册表、`PATH`、各盘符 `SEGGER` 与 STM32CubeIDE 插件目录，也支持通过环境变量 `JLINK_LIB_PATH` 手动指定 `JLink_x64.dll`。
+
+##### 方式 A：Windows 图形安装向导（推荐，免预装 Git / Python，可选安装位置）
+像传统安装包一样**通过图形窗口浏览选择安装目录（默认 `D:\LiveDebug` 或 `%LOCALAPPDATA%\Programs\LiveDebug`）**，勾选桌面/开始菜单快捷方式，自动检测或通过 `winget` 安装 Python 3.12、创建独立 `.venv` 虚拟环境与桌面快捷方式，并附带一键卸载程序 `Uninstall-LiveDebug.bat`：
+
+- **方法 1（免下载源码，PowerShell 一行直接启动安装器）**：在普通 PowerShell 中执行：
+
+```powershell
+irm https://raw.githubusercontent.com/SUT-DTS/LiveDebug/main/installer/Install-LiveDebug.ps1 | iex
+```
+
+- **方法 2（已下载压缩包/源码）**：解压仓库后，直接双击根目录的 **`Install-LiveDebug.bat`** 即可启动图形安装向导。
+
+##### 方式 B：Python 通用图形/命令行安装向导（已装 Python 时适用）
+若本机已安装 Python 3.9+，也可直接运行内置向导选择安装路径：
+
+```powershell
+# 图形窗口选择安装位置并部署：
+python install_wizard.py
+
+# 或通过参数直接静默安装到指定路径：
+python install_wizard.py --prefix D:\LiveDebug --yes
+```
+
+##### 方式 C：手动命令行安装（免 Git / 有 Git 均可）
+- **未安装 Git（PowerShell 自带下载解压，注意先切出 `system32` 目录）**：
+
+```powershell
+cd "$HOME\Desktop"
+Invoke-WebRequest -Uri "https://codeload.github.com/SUT-DTS/LiveDebug/zip/refs/heads/main" -OutFile "LiveDebug.zip"
+Expand-Archive -Path "LiveDebug.zip" -DestinationPath "." -Force
+cd "LiveDebug-main"
+pip install -e ".[jlink]"
+python main.py
+```
+
+- **已安装 Git（`git --version` 可用，需 64 位 Python 3.9+）**：
+
+```powershell
+git clone https://github.com/SUT-DTS/LiveDebug.git
+cd LiveDebug
+pip install -e ".[jlink]"
+python main.py          # 或直接运行 live-debug
+```
+
+##### 方式 D：生成免 Python 单文件或 Inno Setup 标准 `Setup.exe` 安装包（Windows）
+若需分发给完全离线/无网络机器，可构建单文件 `.exe` 或使用仓库内 [packaging/windows_installer.iss](packaging/windows_installer.iss) 编译 `LiveDebug-Setup-v*-win64.exe`（支持浏览目录安装与「控制面板」卸载；GitHub Actions 自动构建模板见 [packaging/release-windows.yml.example](packaging/release-windows.yml.example)）：
+
+```powershell
+pip install -e ".[jlink,app]"
+
+# 打包便携单文件版（输出在 dist\live-debug.exe）：
+pyinstaller packaging/live_debug.spec
+
+# 或打包目录版 + Inno Setup 安装包（需安装 Inno Setup 6，输出在 dist\installer\）：
+$env:LIVE_DEBUG_ONEDIR = "1"
+pyinstaller --noconfirm packaging/live_debug.spec
+iscc packaging/windows_installer.iss
+```
+
+---
+
+#### 2. Linux 安装方式
+
+> **真机连接驱动**：前往 SEGGER 官网下载并安装 [J-Link Software Pack (Linux)](https://www.segger.com/downloads/jlink/)（`.deb` / `.rpm` / `.tgz`，会自动安装 `/opt/SEGGER/JLink` 与 USB udev 规则）。
+
+##### 方式 A：图形 / 终端安装向导（可自由选择安装位置）
+
+```bash
+git clone https://github.com/SUT-DTS/LiveDebug.git
+cd LiveDebug
+
+# 打开图形安装向导（选择安装位置、创建独立 .venv 与应用菜单快捷方式）：
+python3 install_wizard.py
+
+# 或通过 CLI 参数非交互安装到自定义目录（如 ~/Apps/LiveDebug）：
+python3 install_wizard.py --prefix ~/Apps/LiveDebug --yes
+```
+
+##### 方式 B：直接 `pip` 安装开发/运行环境
 
 ```bash
 git clone https://github.com/SUT-DTS/LiveDebug.git
@@ -99,69 +177,26 @@ pip install -e .
 
 # 真机 J-Link + 完整功能推荐：
 pip install -e ".[jlink]"
-```
 
-3. **启动程序**：
-
-```bash
-# 直接运行（可点顶栏目标配置选 ELF 或勾选“离线模拟 Mock”）
+# 运行：
 live-debug
-
-# 或指定 ELF / 芯片型号 / 主题
+# 或指定参数 / 不安装直接运行：
 live-debug --elf build/your_firmware.elf --device STM32F407IG --theme dark
-
-# 不安装直接从仓库根目录运行：
-python main.py
-# 或
-python -m live_debug
+python3 main.py
 ```
 
-4. **加入桌面应用菜单 & 打包独立可执行文件（Linux）**：
+##### 方式 C：加入 Linux 桌面应用菜单 & 打包独立可执行文件
 
 ```bash
-# 写入 ~/.local/share/applications/live-debug.desktop 与图标
-python install_desktop.py      # 或 make desktop
+# 写入 ~/.local/share/applications/live-debug.desktop 与图标（支持从源码原目录直接启动）
+python3 install_desktop.py      # 或 make desktop
 
 # 从桌面应用菜单卸载
 make uninstall-desktop
 
-# 打包单文件（输出在 dist/live-debug）
+# 使用 PyInstaller 打包独立单文件（输出在 dist/live-debug）
 pip install -e ".[app]"
 pyinstaller packaging/live_debug.spec   # 或 make app
-```
-
----
-
-#### 2. Windows（Windows 10 / 11）安装方式
-
-1. **安装 Python 3.9+（推荐 64 位）**：
-   - 从 Python 官网或 Anaconda / Miniconda 安装 **64 位** Python；若使用官网安装包，请勾选 **Add python.exe to PATH**。
-2. **安装 SEGGER J-Link Windows 驱动（真机必需）**：
-   - 前往 [SEGGER J-Link Downloads](https://www.segger.com/downloads/jlink/) 下载并安装 **Windows (64-bit / x64)** 版 J-Link Software Pack。
-   - **重要提示**：仅安装 Python 包不会附带 SEGGER 原生库 `JLink_x64.dll` / `JLinkARM.dll`；若缺少该驱动，连接时会提示未找到可用 J-Link 驱动库（旧版本会显示 `Expected to be given a valid DLL.`）。
-   - 若将 J-Link 安装在自定义盘符（如 `D:\SEGGER`）或仅安装了 STM32CubeIDE，程序会自动搜索 Windows 注册表、`PATH`、各盘符 `SEGGER` 与 STM32CubeIDE 插件目录；也可手动设置环境变量 `JLINK_LIB_PATH` 指向 `JLink_x64.dll` 文件路径。
-   - 请保证 Python 与 J-Link DLL 位数一致（64 位 Python 使用 `JLink_x64.dll`，32 位 Python 使用 `JLinkARM.dll`）。
-3. **克隆仓库并安装依赖**（在 PowerShell / CMD 中运行）：
-
-```powershell
-git clone https://github.com/SUT-DTS/LiveDebug.git
-cd LiveDebug
-pip install -e ".[jlink]"
-```
-
-> 若电脑未安装 Git，也可在 GitHub 页面点击 **Code -> Download ZIP** 解压后进入目录执行 `pip install -e ".[jlink]"`。
-
-4. **启动或打包为 Windows 可执行文件**：
-
-```powershell
-# 直接启动：
-python main.py
-# 或使用命令入口：
-live-debug
-
-# 打包为免安装独立 exe（输出在 dist\live-debug.exe）：
-pip install -e ".[app]"
-pyinstaller packaging/live_debug.spec
 ```
 
 ---
@@ -224,7 +259,10 @@ git pull --ff-only origin main
 ```text
 LiveDebug/
 ├── main.py                  # 免安装直接启动入口（自动检测 PySide6 环境）
+├── install_wizard.py        # 跨平台安装向导（自选安装目录、独立 .venv 与快捷方式）
+├── Install-LiveDebug.bat    # Windows 一键双击安装向导入口
 ├── install_desktop.py       # Linux .desktop 应用菜单与图标安装脚本
+├── installer/               # Windows 零依赖 PowerShell WinForms 图形安装器
 ├── live_debug/
 │   ├── core.py              # 主题预设、配置读写、DWARF 展开、历史缓冲、姿态矩阵 math
 │   ├── backend.py           # MockBackend 与 JLinkBackend 内存读写后端
@@ -238,8 +276,8 @@ LiveDebug/
 │   ├── qt_theme.py          # M3 QSS 样式表、毛玻璃模糊渲染与弹窗管理
 │   ├── updater.py           # 启动自动检查更新、Git / 源码包升级与仓库迁移
 │   └── vendor/              # 内置 pyelftools 与 pylink 回退库及原始许可
-├── packaging/               # PyInstaller 打包配置 live_debug.spec
-├── assets/                  # 应用图标与矢量控件资源
+├── packaging/               # PyInstaller 打包配置 live_debug.spec 与 Inno Setup (.iss)
+├── assets/                  # 应用图标 (png/svg/ico) 与矢量控件资源
 └── tests/                   # 单元测试与 PySide6 集成测试
 ```
 

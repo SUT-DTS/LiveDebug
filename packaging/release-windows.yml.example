@@ -1,0 +1,88 @@
+name: Build Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Extract app version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (python -c "import re; print(re.search(r'__version__\s*=\s*[\""\x27]([^\""\x27]+)', open('live_debug/__init__.py').read()).group(1))").Trim()
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[jlink,app]" pillow
+
+      - name: Ensure Windows icon.ico
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "assets\icon.ico")) {
+            python -c "from PIL import Image; Image.open('assets/icon.png').convert('RGBA').save('assets/icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          }
+
+      - name: Build onedir bundle with PyInstaller
+        shell: pwsh
+        run: |
+          $env:LIVE_DEBUG_ONEDIR = "1"
+          pyinstaller --noconfirm --clean packaging/live_debug.spec
+
+      - name: Create portable zip archive
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path "dist\live-debug\*" -DestinationPath "dist\LiveDebug-v$v-win64-portable.zip" -Force
+
+      - name: Download ChineseSimplified.isl for Inno Setup (if missing)
+        shell: pwsh
+        run: |
+          $isl = "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
+          if (-not (Test-Path $isl)) {
+            try {
+              Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $isl -UseBasicParsing
+            } catch {
+              Write-Host "Skipping ChineseSimplified.isl, falling back to English ISL"
+            }
+          }
+
+      - name: Build Windows Setup Installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" "packaging\windows_installer.iss"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveDebug-Windows-x64
+          path: |
+            dist/installer/*.exe
+            dist/*.zip
+
+      - name: Attach to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/installer/*.exe
+            dist/*.zip
+          generate_release_notes: true
