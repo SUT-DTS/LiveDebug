@@ -230,6 +230,8 @@ class TestSamplingEngine(unittest.TestCase):
                 sdlg._apply()
                 self.assertFalse(win.cfg["jlink_hss"])
                 sdlg._reset()
+                self.assertFalse(win.cfg["jlink_hss"])  # reset staged until 应用
+                sdlg._apply()
                 self.assertTrue(win.cfg["jlink_hss"])
                 self.assertAlmostEqual(win.cfg["default_poll_ms"], 4.0, places=2)
             finally:

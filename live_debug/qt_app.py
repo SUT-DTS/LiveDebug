@@ -440,12 +440,11 @@ class LiveDebugMainWindow(QWidget):
             self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
 
     def _init_workspace_windows(self) -> None:
-        saved = self.cfg.get("workspace_windows")
-        if isinstance(saved, list) and saved:
-            self._restore_window_list(saved, animate=False)
-        else:
-            # Non-preset startup places only the primary full-stage waveform window
-            self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
+        # Always launch with a clean default workspace & empty watch state (no cross-run leftovers).
+        self.cfg["workspace_windows"] = []
+        self.cfg["active_preset"] = ""
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0}
+        self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
         self._rebuild_taskbar()
         self._sync_hud_and_views()
 
@@ -454,13 +453,15 @@ class LiveDebugMainWindow(QWidget):
         name_map = {"wave": "波形", "pose": "3D 姿态", "xy": "XY 相图", "fft": "FFT 频谱"}
         used_tags = {sw.short_tag for sw in self.stage.windows}
         used_ids = {sw.win_id for sw in self.stage.windows}
-        seq = self._win_seq.get(kind, 0) + 1
+        used_titles = {sw.title for sw in self.stage.windows}
+        seq = 1
         while True:
             tag = f"{prefix_map[kind]}{seq}"
             wid = f"{kind}-{seq}"
-            if tag not in used_tags and wid not in used_ids:
+            title = f"{name_map[kind]} {seq}"
+            if tag not in used_tags and wid not in used_ids and title not in used_titles:
                 self._win_seq[kind] = seq
-                return wid, tag, f"{name_map[kind]} {seq}"
+                return wid, tag, title
             seq += 1
 
     def _default_cascade_rect(self) -> tuple[str | None, object | None]:
@@ -765,14 +766,129 @@ class LiveDebugMainWindow(QWidget):
         pop.move(pos.x(), pos.y() + 8)
         pop.exec()
 
-    def _apply_target_state(self, st: dict) -> None:
-        self.elf_path = st["elf"]
-        self.device_name = st["device"]
+    @staticmethod
+    def _norm_elf_key(path: str) -> str:
+        raw = (path or "").strip()
+        if not raw:
+            return ""
+        try:
+            p = Path(raw)
+            if p.exists():
+                return os.path.normcase(str(p.resolve()))
+        except OSError:
+            pass
+        return os.path.normcase(os.path.normpath(raw))
+
+    def _clear_all_watches_and_views(self) -> None:
+        """Clear watch list, sample history, DWARF child cache, and all component variable bindings."""
+        self._stop_polling()
+        self._dwarf_timer.stop()
+        self._dwarf_result = {}
+        self._dwarf_applied = False
+        self._pose_var_cache.clear()
+        self._child_last_vals.clear()
+        self._last_sample_t = 0.0
+        self._smp_n = 0
+        self._smp_last = 0
+        self._color_idx = 0
+        with self._state_lock:
+            self.watch = []
+            self._child_vars.clear()
+        self.symbols = []
+
+        pose_var_fields = (
+            "px", "py", "pz", "q", "qw", "qx", "qy", "qz",
+            "e", "roll", "yaw", "pitch", "r9", "m4",
+        )
+        for sw in self.stage.windows:
+            c = sw.content
+            if isinstance(c, WaveView):
+                if c.canvas.selected_vars is not None:
+                    c.canvas.selected_vars.clear()
+                c.canvas.channel_subplot.clear()
+                c.canvas.channel_norm.clear()
+                c.canvas.clear_markers()
+                c.canvas.clear_fit_overlays()
+                c.refresh_var_list()
+                c.canvas.update()
+            elif isinstance(c, PoseView):
+                st = c.dump_state()
+                for obj in st.get("pose_objects") or []:
+                    for k in pose_var_fields:
+                        obj[k] = ""
+                c.load_state(st)
+                c.pose_R = None
+                c.pose_pos = None
+                c.obj_trails.clear()
+                c.refresh_symbol_choices()
+                c.canvas.update()
+            elif isinstance(c, XYPlotView):
+                c.load_state({"x_var": "", "y_var": ""})
+            elif isinstance(c, FFTView):
+                c.load_state({"vars": []})
+
+        self.cfg["active_preset"] = ""
+        self._sync_hud_and_views()
+        if self._palette_dlg is not None and self._palette_dlg.isVisible():
+            self._palette_dlg.refresh()
+        if self._hist_dlg is not None and self._hist_dlg.isVisible():
+            self._hist_dlg.refresh_vars()
+            self._hist_dlg.refresh_table()
+
+    def _apply_target_state(self, st: dict, reset_watches: bool = True) -> None:
+        old_elf = self._norm_elf_key(self.elf_path)
+        new_elf = self._norm_elf_key(str(st["elf"]))
+        old_mock = bool(self.mock_mode)
+        new_mock = bool(st["mock"])
+        elf_changed = new_elf != old_elf
+        mock_changed = new_mock != old_mock
+
+        self.elf_path = str(st["elf"]).strip()
+        self.device_name = str(st["device"])
         self.speed_khz = int(st["speed"])
         self.poll_ms = max(0.1, float(st["poll_ms"]))
-        self.mock_mode = bool(st["mock"])
+        self.mock_mode = new_mock
         self._poll_val = self.poll_ms
         self._refresh_target_pill()
+
+        if not reset_watches:
+            return
+        if mock_changed:
+            self._stop_session()
+            self._clear_all_watches_and_views()
+            self._refresh_offline_symbols_for_target()
+            self._log("已切换数据源模式，已清空旧工程变量", "info")
+        elif elf_changed:
+            self._clear_all_watches_and_views()
+            if self.backend is not None and self.backend.connected:
+                self._load_symbols_from_backend()
+                if self.elf_path and Path(self.elf_path).is_file():
+                    self._start_dwarf_loader(self.elf_path)
+            else:
+                self._refresh_offline_symbols_for_target()
+            nm = Path(self.elf_path).name if self.elf_path else "未选择"
+            self._log(f"已切换目标 ELF ({nm})，已清空旧工程变量", "info")
+
+    def backdrop_sig(self, t_bucket: int = 0) -> tuple:
+        """Return throttled backdrop state signature so top-level frosted dialogs track live changes."""
+        inner = self.stage.backdrop_sig(t_bucket)
+        if isinstance(inner, tuple) and len(inner) == 2 and inner[0] == "__split__":
+            stage_layout, stage_anim = inner[1]
+            layout = (
+                stage_layout,
+                self._status_text,
+                int(self.width()),
+                int(self.height()),
+                str(self.cfg.get("theme_id", "")),
+            )
+            return ("__split__", (layout, stage_anim))
+        return (
+            inner,
+            self._status_text,
+            int(self.width()),
+            int(self.height()),
+            str(self.cfg.get("theme_id", "")),
+        )
 
     def _dump_workspace_windows(self) -> list[dict]:
         aw = self.stage.active_window()
@@ -795,7 +911,7 @@ class LiveDebugMainWindow(QWidget):
         return win_records
 
     def _save_workspace_preset(self, name: str, target_st: dict) -> None:
-        self._apply_target_state(target_st)
+        self._apply_target_state(target_st, reset_watches=False)
         watch_snap = []
         for it in self.watch:
             watch_snap.append({
@@ -2429,6 +2545,7 @@ class LiveDebugMainWindow(QWidget):
                 on_check_update=lambda: self.start_update_check(interactive=True),
             )
         if first or not self._settings_dlg.isVisible():
+            self._settings_dlg.reload_from_cfg()
             g = self.frameGeometry()
             cx = g.x() + max(20, (g.width() - self._settings_dlg.width()) // 2)
             cy = g.y() + max(20, (g.height() - self._settings_dlg.height()) // 2)
@@ -2450,8 +2567,6 @@ class LiveDebugMainWindow(QWidget):
             except Exception:  # noqa: BLE001
                 pass
             self.backend = None
-        win_records = self._dump_workspace_windows()
-        primary_pv = next((sw.content for sw in self.stage.windows if isinstance(sw.content, PoseView)), None)
         for sw in self.stage.windows:
             c = sw.content
             if hasattr(c, "cleanup"):
@@ -2459,17 +2574,10 @@ class LiveDebugMainWindow(QWidget):
                     c.cleanup()
                 except Exception:  # noqa: BLE001
                     pass
-        self.cfg["workspace_windows"] = win_records
-        if primary_pv is not None:
-            primary_pv.store_current()
-            self.cfg["pose_objects"] = primary_pv.pose_objs[:10]
-            if primary_pv.pose_objs:
-                try:
-                    self.cfg["trail_seconds"] = min(
-                        60.0, max(0.1, float(primary_pv.pose_objs[0].get("trail", 1.0)))
-                    )
-                except (TypeError, ValueError):
-                    pass
+        # Always launch with a clean fresh workspace next time (explicit presets remain saved).
+        self.cfg["workspace_windows"] = []
+        self.cfg["active_preset"] = ""
+        self.cfg["pose_objects"] = []
         save_config(self.cfg)
         super().closeEvent(event)
 

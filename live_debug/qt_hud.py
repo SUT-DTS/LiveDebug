@@ -31,6 +31,7 @@ from .core import WatchItem, children_of, expandable, type_label
 from .elfsyms import format_bytes
 from .qt_theme import (
     MONO_FONT_FALLBACK_CSS,
+    BackdropRefreshWatcher,
     add_themed_submenu,
     choose_color_qt,
     hex_to_rgba,
@@ -611,6 +612,7 @@ class HudWatchOverlay(QFrame):
         bl.addWidget(self.foot_bar)
 
         outer.addWidget(self.body, 1)
+        self._backdrop_watcher = BackdropRefreshWatcher(self, backdrop=parent)
         self.apply_theme()
         self.reposition()
 

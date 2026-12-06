@@ -379,17 +379,23 @@ class TestQtAppIntegration(unittest.TestCase):
         self.assertFalse(hasattr(sdlg, "_color_btns"))
         self.assertGreaterEqual(len(THEME_PRESETS), 12)
         self.assertEqual(len(sdlg._theme_cards), len(THEME_PRESETS))
-        sdlg.select_theme("cyber", live=True)
+        orig_tid = win.cfg.get("theme_id", "dark")
+        sdlg.select_theme("cyber", live=False)
+        self.assertEqual(win.cfg.get("theme_id", "dark"), orig_tid)  # staged until 应用
+        sdlg._apply()
         self.assertEqual(win.cfg["theme_id"], "cyber")
         self.assertEqual(win.cfg["accent"], "#66FCF1")
-        sdlg.select_theme("paper", live=True)
-        self.assertEqual(win.cfg["theme_id"], "paper")
-        self.assertEqual(win.cfg["theme"], "light")
+        sdlg.select_theme("paper", live=False)
+        self.assertEqual(win.cfg["theme_id"], "cyber")
         sdlg.line_w_spin.setValue(2.4)
         sdlg._apply()
+        self.assertEqual(win.cfg["theme_id"], "paper")
+        self.assertEqual(win.cfg["theme"], "light")
         self.assertAlmostEqual(win.cfg["wave_line_width"], 2.4)
         sdlg.repaint()
         sdlg._reset()
+        self.assertEqual(win.cfg["theme_id"], "paper")
+        sdlg._apply()
         self.assertEqual(win.cfg["theme_id"], "dark")
         sdlg.close()
 
@@ -406,23 +412,6 @@ class TestQtAppIntegration(unittest.TestCase):
         win._apply_cfg()
         win.cfg.update(DARK_THEME)
         win._apply_cfg()
-
-        dlg = TargetPopover(
-            win,
-            get_state=lambda: {
-                "elf": win.elf_path, "device": win.device_name,
-                "speed": win.speed_khz, "poll_ms": win.poll_ms, "mock": win.mock_mode,
-            },
-            on_apply=win._apply_target_state,
-            last_dir=win._last_dir,
-            remember_dir=win._remember_dir,
-        )
-        self.assertEqual(dlg.windowType(), Qt.Dialog)
-        dlg.elf_edit.setText("/tmp/demo_fw.elf")
-        dlg.mock_chk.setChecked(False)
-        dlg._finish()
-        self.assertEqual(win.elf_path, "/tmp/demo_fw.elf")
-        self.assertIn("demo_fw.elf", win.target_btn.text())
 
         # #6 Multi-subplot routing & single-channel normalization integration + HUD multi-window badge
         win._focus_kind("wave")
@@ -456,6 +445,25 @@ class TestQtAppIntegration(unittest.TestCase):
         win.wave_view.add_subplot_btn.click()
         win.wave_view.canvas.grab()
         self.assertEqual(len(win.wave_view.canvas._panes), 2)
+
+        # Switching TargetPopover ELF/Mock mode updates target state and clears old watches cleanly
+        dlg = TargetPopover(
+            win,
+            get_state=lambda: {
+                "elf": win.elf_path, "device": win.device_name,
+                "speed": win.speed_khz, "poll_ms": win.poll_ms, "mock": win.mock_mode,
+            },
+            on_apply=win._apply_target_state,
+            last_dir=win._last_dir,
+            remember_dir=win._remember_dir,
+        )
+        self.assertEqual(dlg.windowType(), Qt.Dialog)
+        dlg.elf_edit.setText("/tmp/demo_fw.elf")
+        dlg.mock_chk.setChecked(False)
+        dlg._finish()
+        self.assertEqual(win.elf_path, "/tmp/demo_fw.elf")
+        self.assertIn("demo_fw.elf", win.target_btn.text())
+        self.assertEqual(win.watch, [])
 
         win.close()
 
@@ -818,19 +826,14 @@ class TestQtAppIntegration(unittest.TestCase):
                 win._apply_cfg()
                 self.qapp.processEvents()
 
-                # Close persists workspace_windows; reopening restores snapped components & vars
+                # Close + relaunch starts completely fresh (single clean Wave 1, zero old windows/vars)
                 win.close()
                 win = None
                 win2 = LiveDebugMainWindow(theme_override="dark")
                 self.qapp.processEvents()
-                kinds = [sw.kind for sw in win2.stage.windows]
-                self.assertEqual(kinds.count("wave"), 2)
-                self.assertEqual(kinds.count("xy"), 1)
-                self.assertEqual(kinds.count("fft"), 1)
-                restored_xy = next(sw for sw in win2.stage.windows if sw.kind == "xy")
-                self.assertEqual(restored_xy.snap_zone, "tr")
-                self.assertEqual(restored_xy.content.canvas.x_var, cos_var.name)
-                self.assertEqual(restored_xy.content.canvas.y_var, sin_var.name)
+                self.assertEqual([sw.kind for sw in win2.stage.windows], ["wave"])
+                self.assertEqual(win2.stage.windows[0].title, "波形 1")
+                self.assertEqual(win2.watch, [])
             finally:
                 if win is not None:
                     win.close()
@@ -1587,6 +1590,8 @@ class TestQtAppIntegration(unittest.TestCase):
                 self.assertFalse(dpix.isNull())
 
                 sdlg._reset()
+                self.assertEqual(win.cfg["bg_image_path"], img_path)  # reset only stages until 应用
+                sdlg._apply()
                 self.qapp.processEvents()
                 self.assertEqual(win.cfg["bg_image_path"], "")
                 self.assertEqual(win.cfg["bg_win_opacity"], 100)

@@ -686,7 +686,7 @@ class WorkspaceStage(QWidget):
             return vis[0].content
         return None
 
-    def backdrop_sig(self, t_bucket: int) -> tuple:
+    def backdrop_sig(self, _t_bucket: int = 0) -> tuple:
         cfg = self._get_cfg()
         bg_sig = (
             str(cfg.get("bg_image_path", "") or ""),
@@ -697,12 +697,16 @@ class WorkspaceStage(QWidget):
             int(cfg.get("bg_win_opacity", 100)),
         )
         vis = [w for w in self.windows if not w.minimized and w.isVisible()]
-        sigs = []
+        layout_sigs = []
+        anim_sigs = []
         for w in vis:
             c = getattr(w.content, "canvas", None)
             cgen = getattr(c, "_paint_gen", 0) if c is not None else 0
-            sigs.append((w.win_id, w.x(), w.y(), w.width(), w.height(), w.snap_zone, cgen if cgen <= 1 else t_bucket))
-        return (tuple(sigs), self._active_id, bg_sig)
+            drw = getattr(w.content, "drawer", None)
+            dvis = (drw.x(), drw.width()) if (drw is not None and drw.isVisible()) else (-1, 0)
+            layout_sigs.append((w.win_id, w.x(), w.y(), w.width(), w.height(), w.snap_zone, dvis))
+            anim_sigs.append((w.win_id, cgen))
+        return ("__split__", ((tuple(layout_sigs), self._active_id, bg_sig), tuple(anim_sigs)))
 
     def _next_cascade_rect(self) -> QRect:
         n = len(self.windows)

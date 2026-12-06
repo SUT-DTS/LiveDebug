@@ -1,0 +1,217 @@
+"""Regression tests for fresh startup, ELF switch reset, window numbering, apply-only settings, and live frosted sync."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication
+
+from live_debug.backend import Var
+from live_debug.core import build_initial_config, save_config
+from live_debug.qt_app import LiveDebugMainWindow
+from live_debug.qt_dialogs import SettingsDialog
+from live_debug.qt_theme import _backdrop_state_sig, invalidate_backdrop_caches
+
+
+def _ensure_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv[:1])
+    return app
+
+
+class TestUxFixes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp_cfg = tempfile.TemporaryDirectory()
+        cls._old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = cls._tmp_cfg.name
+        cls.qapp = _ensure_app()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._old_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = cls._old_xdg
+        cls._tmp_cfg.cleanup()
+
+    def test_fresh_startup_ignores_previous_windows_and_vars(self) -> None:
+        cfg = build_initial_config()
+        cfg["workspace_windows"] = [
+            {"win_id": "wave-1", "kind": "wave", "short_tag": "波1", "title": "波形 1", "state": {"vars": ["foo"]}},
+            {"win_id": "pose-1", "kind": "pose", "short_tag": "3D1", "title": "3D 姿态 1", "state": {"pose_objects": [{"q": "q_old"}]}},
+        ]
+        cfg["pose_objects"] = [{"q": "q_old"}]
+        save_config(cfg)
+
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            self.assertEqual(len(win.stage.windows), 1)
+            self.assertEqual(win.stage.windows[0].kind, "wave")
+            self.assertEqual(win.stage.windows[0].title, "波形 1")
+            self.assertEqual(win.stage.windows[0].content.watched_names(), [])
+            self.assertEqual(win.watch, [])
+        finally:
+            win.close()
+
+    def test_switch_elf_clears_old_project_watches_and_keeps_on_same_elf(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            elf_a = str(Path(__file__).resolve().parent.parent / "tests" / "dummy_a.elf")
+            elf_b = str(Path(__file__).resolve().parent.parent / "tests" / "dummy_b.elf")
+            win.elf_path = elf_a
+            v1 = Var("motor_spd", 0x2000_0010, 4, "f32", 1)
+            v2 = Var("imu_q", 0x2000_0020, 16, "f32", 4)
+            win.symbols = [v1, v2]
+            win._add_watch(v1)
+            win._child_vars["imu_q[0]"] = Var("imu_q[0]", 0x2000_0020, 4, "f32", 1)
+
+            sw_pose = win._spawn_component("pose", state={"pose_objects": [{"model": "正方体", "q": "imu_q"}]})
+            sw_xy = win._spawn_component("xy", state={"x_var": "motor_spd", "y_var": "imu_q[0]"})
+            sw_fft = win._spawn_component("fft", state={"vars": ["motor_spd"]})
+            self.assertIn("motor_spd", win.wave_view.watched_names())
+
+            # Updating poll rate on SAME elf keeps watches intact
+            win._apply_target_state({
+                "elf": elf_a,
+                "device": "STM32F407IG",
+                "speed": 8000,
+                "poll_ms": 2.0,
+                "mock": False,
+            })
+            self.assertEqual({w.var.name for w in win.watch}, {"motor_spd", "imu_q"})
+            self.assertIn("motor_spd", win.wave_view.watched_names())
+
+            # Switching to a DIFFERENT elf wipes old watches, _child_vars, and all view bindings
+            win._apply_target_state({
+                "elf": elf_b,
+                "device": "STM32F407IG",
+                "speed": 8000,
+                "poll_ms": 2.0,
+                "mock": False,
+            })
+            self.assertEqual(win.watch, [])
+            self.assertEqual(win._child_vars, {})
+            self.assertEqual(win.wave_view.watched_names(), [])
+            self.assertEqual(sw_pose.content.watched_names(), [])
+            self.assertEqual(sw_xy.content.watched_names(), [])
+            self.assertEqual(sw_fft.content.watched_names(), [])
+        finally:
+            win.close()
+
+    def test_window_numbering_reuses_smallest_closed_index(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = False
+            w1 = win.stage.windows[0]
+            self.assertEqual((w1.win_id, w1.short_tag, w1.title), ("wave-1", "波1", "波形 1"))
+
+            w2 = win._spawn_component("wave")
+            self.assertEqual((w2.win_id, w2.short_tag, w2.title), ("wave-2", "波2", "波形 2"))
+
+            # Close 波形 1 -> next opened waveform must be 波形 1 (NOT 波形 3)
+            win.stage.close_window("wave-1")
+            self.qapp.processEvents()
+            w_reopened = win._spawn_component("wave")
+            self.assertEqual((w_reopened.win_id, w_reopened.short_tag, w_reopened.title), ("wave-1", "波1", "波形 1"))
+
+            # Open 波形 3, close 波形 2 -> next opened reuses 波形 2
+            w3 = win._spawn_component("wave")
+            self.assertEqual(w3.title, "波形 3")
+            win.stage.close_window("wave-2")
+            self.qapp.processEvents()
+            w_gap = win._spawn_component("wave")
+            self.assertEqual(w_gap.title, "波形 2")
+        finally:
+            win.close()
+
+    def test_settings_dialog_applies_only_on_apply_click(self) -> None:
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.cfg["animations"] = True
+            save_config(win.cfg)
+            sdlg = SettingsDialog(win, win.cfg, win._apply_cfg, win._log)
+
+            # Clicking a theme card & editing bg sliders does NOT change live config until _apply()
+            sdlg._theme_cards["cyber"].click()
+            sdlg.bg_blur_spin.setValue(24)
+            sdlg.bg_win_op_spin.setValue(72)
+            sdlg.anim_chk.setChecked(False)
+            self.qapp.processEvents()
+            self.assertEqual(win.cfg["theme_id"], "dark")
+            self.assertEqual(win.cfg["bg_blur"], 0)
+            self.assertEqual(win.cfg["bg_win_opacity"], 100)
+            self.assertTrue(win.cfg["animations"])
+
+            # Closing without apply discards staged edits cleanly
+            sdlg.close()
+            self.assertEqual(sdlg._theme_id, "dark")
+            self.assertEqual(sdlg.bg_blur_spin.value(), 0)
+            self.assertTrue(sdlg.anim_chk.isChecked())
+
+            # Re-editing and clicking _apply commits all choices
+            sdlg.select_theme("cyber", live=False)
+            sdlg.bg_blur_spin.setValue(18)
+            sdlg._apply()
+            self.assertEqual(win.cfg["theme_id"], "cyber")
+            self.assertEqual(win.cfg["bg_blur"], 18)
+        finally:
+            win.close()
+
+    def test_live_frosted_backdrop_updates_with_moving_wave_and_stops_when_idle(self) -> None:
+        invalidate_backdrop_caches()
+        win = LiveDebugMainWindow(theme_override="dark")
+        try:
+            win.resize(1100, 700)
+            win.show()
+            self.qapp.processEvents()
+
+            wv = win.wave_view
+            self.assertIsNotNone(wv)
+            wv.canvas.repaint()
+            sdlg = SettingsDialog(win, win.cfg, win._apply_cfg, win._log)
+            sdlg.move(140, 120)
+            sdlg.show()
+            sdlg.repaint()
+            self.qapp.processEvents()
+
+            # Dynamic signature must stay stable when canvas behind is idle
+            sig_idle_1 = _backdrop_state_sig(win)
+            time.sleep(0.11)
+            sig_idle_2 = _backdrop_state_sig(win)
+            self.assertEqual(sig_idle_1, sig_idle_2)
+
+            # Advance wave data/paint generation behind open SettingsDialog -> signature & glass cache update cleanly
+            v = Var("sig_x", 0x2000_0000, 4, "f32", 1)
+            win.symbols = [v]
+            it = win._ensure_watch_var(v)
+            wv.add_var("sig_x")
+            for k in range(25):
+                it.append_sample(k * 0.01, [10.0 * k], b"\x00\x00\x00\x00")
+            wv.canvas.repaint()
+            time.sleep(0.10)
+            sig_moved = _backdrop_state_sig(win)
+            self.assertNotEqual(sig_idle_2, sig_moved)
+
+            prev_cache = getattr(sdlg, "_frosted_panel_cache", None)
+            sdlg.repaint()
+            new_cache = getattr(sdlg, "_frosted_panel_cache", None)
+            self.assertIsNotNone(new_cache)
+            if prev_cache is not None:
+                self.assertNotEqual(prev_cache[0], new_cache[0])
+            sdlg.close()
+        finally:
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

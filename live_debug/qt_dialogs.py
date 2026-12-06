@@ -63,6 +63,7 @@ from .qt_hud import populate_pose_submenu
 from .qt_plots import compute_fft_auto_range, compute_fft_spectrum, extract_significant_peaks
 from .qt_theme import (
     MONO_FONT_FALLBACK_CSS,
+    BackdropRefreshWatcher,
     ask_open_file,
     hex_to_rgba,
     invalidate_backdrop_caches,
@@ -774,6 +775,7 @@ class SettingsDialog(QDialog):
         self._log = log_fn
         self._on_check_update = on_check_update
         self._drag_offset = None
+        self._pending_bg_dir = ""
 
         cur_tid = str(cfg.get("theme_id") or cfg.get("theme") or "dark")
         if cur_tid not in THEME_PRESETS:
@@ -833,7 +835,7 @@ class SettingsDialog(QDialog):
         for idx, (tid, (tname, preset)) in enumerate(THEME_PRESETS.items()):
             card = ThemeSwatchCard(tid, tname, preset, self)
             card.set_selected(tid == self._theme_id)
-            card.clicked.connect(lambda _=False, k=tid: self.select_theme(k, live=True))
+            card.clicked.connect(lambda _=False, k=tid: self.select_theme(k, live=False))
             self._theme_cards[tid] = card
             grid.addWidget(card, idx // 3, idx % 3)
         ui_lay.addLayout(grid)
@@ -977,7 +979,7 @@ class SettingsDialog(QDialog):
         self._bg_live_timer = QTimer(self)
         self._bg_live_timer.setSingleShot(True)
         self._bg_live_timer.setInterval(35)
-        self._bg_live_timer.timeout.connect(self._apply_bg_live)
+        self._bg_live_timer.timeout.connect(self._refresh_bg_preview)
 
         self.bg_preview_lbl = QLabel()
         self.bg_preview_lbl.setFixedHeight(104)
@@ -1065,6 +1067,7 @@ class SettingsDialog(QDialog):
         btns.addWidget(cls_b)
         btns.addWidget(app_b)
         lay.addLayout(btns)
+        self._backdrop_watcher = BackdropRefreshWatcher(self)
         self.sync_theme()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -1087,6 +1090,48 @@ class SettingsDialog(QDialog):
         super().showEvent(event)
         self.sync_theme()
         QTimer.singleShot(25, self.update)
+
+    def reload_from_cfg(self) -> None:
+        """Reset all staged dialog inputs back to the currently applied configuration."""
+        cfg = self.cfg
+        is_dark = cfg.get("theme", "dark") == "dark"
+        cur_tid = str(cfg.get("theme_id") or ("dark" if is_dark else "light"))
+        if cur_tid not in THEME_PRESETS:
+            cur_tid = "dark" if is_dark else "light"
+        self.select_theme(cur_tid, live=False)
+        self.fam_cb.setCurrentText(str(cfg.get("font_family") or default_ui_font_family()))
+        self.size_spin.setValue(int(cfg.get("font_size", 10)))
+        self.log_spin.setValue(int(cfg.get("log_size", 9)))
+        self.wave_style_cb.setCurrentText(str(cfg.get("wave_style", "阶跃")))
+        self.line_w_spin.setValue(float(cfg.get("wave_line_width", 1.8)))
+        self.anim_chk.setChecked(bool(cfg.get("animations", True)))
+        self.swd_spin.setValue(int(cfg.get("default_speed_khz", 4000)))
+        self.poll_spin.setValue(float(cfg.get("default_poll_ms", 4.0)))
+        self.hss_chk.setChecked(bool(cfg.get("jlink_hss", True)))
+        self.whz_spin.setValue(int(cfg.get("default_wave_hz", 200)))
+        self.hist_spin.setValue(int(cfg.get("hist_seconds", 80)))
+        self.archive_chk.setChecked(bool(cfg.get("archive", False)))
+        idx_cm = self.csv_mode_cb.findData(str(cfg.get("csv_mode", "raw")))
+        self.csv_mode_cb.setCurrentIndex(max(0, idx_cm))
+        self.csv_prec_spin.setValue(int(cfg.get("csv_precision", 9)))
+        self.auto_upd_chk.setChecked(bool(cfg.get("auto_check_update", True)))
+        self._bg_image_path = str(cfg.get("bg_image_path", "") or "").strip()
+        self.bg_path_edit.setText(self._bg_image_path)
+        idx_fit = self.bg_fit_cb.findData(str(cfg.get("bg_fit", "cover")))
+        self.bg_fit_cb.setCurrentIndex(max(0, idx_fit))
+        self.bg_blur_spin.setValue(int(cfg.get("bg_blur", 0)))
+        self.bg_opacity_spin.setValue(int(cfg.get("bg_opacity", 85)))
+        self.bg_dim_spin.setValue(int(cfg.get("bg_dim", 25)))
+        self.bg_win_op_spin.setValue(int(cfg.get("bg_win_opacity", 100)))
+        self._refresh_bg_preview()
+
+    def reject(self) -> None:
+        self.reload_from_cfg()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.reload_from_cfg()
+        super().closeEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton and event.position().y() <= 46:
@@ -1118,8 +1163,8 @@ class SettingsDialog(QDialog):
         self._refresh_bg_preview()
         self.update()
 
-    def select_theme(self, theme_id: str, live: bool = True) -> None:
-        """Select a preset theme card; apply immediately when live=True."""
+    def select_theme(self, theme_id: str, live: bool = False) -> None:
+        """Select a preset theme card; apply immediately only when live=True."""
         if theme_id not in THEME_PRESETS:
             return
         self._theme_id = theme_id
@@ -1155,6 +1200,9 @@ class SettingsDialog(QDialog):
         self.cfg["csv_mode"] = str(self.csv_mode_cb.currentData() or "raw")
         self.cfg["csv_precision"] = self.csv_prec_spin.value()
         self.cfg["auto_check_update"] = self.auto_upd_chk.isChecked()
+        if self._pending_bg_dir and Path(self._pending_bg_dir).is_dir():
+            self.cfg["last_dir_bg"] = self._pending_bg_dir
+            self._pending_bg_dir = ""
         self._write_bg_cfg()
         invalidate_backdrop_caches()
         self._on_apply()
@@ -1236,24 +1284,24 @@ class SettingsDialog(QDialog):
             return
         parent = str(Path(path).parent)
         if Path(parent).is_dir():
-            self.cfg["last_dir_bg"] = parent
+            self._pending_bg_dir = parent
         self._bg_image_path = path
         self.bg_path_edit.setText(path)
         if self.bg_opacity_spin.value() <= 5:
             self.bg_opacity_spin.setValue(85)
         if self.bg_win_op_spin.value() >= 100:
             self.bg_win_op_spin.setValue(85)
-        self._apply_bg_live()
-        self._log(f"已导入主背景图片: {Path(path).name}", "ok")
+        self._refresh_bg_preview()
+        self._log(f"已选择背景图片（点击「应用」生效）: {Path(path).name}", "info")
 
     def _clear_bg_image(self) -> None:
         self._bg_image_path = ""
         self.bg_path_edit.clear()
-        self._apply_bg_live()
-        self._log("已清除自定义背景图片", "info")
+        self._refresh_bg_preview()
+        self._log("已清除背景图片（点击「应用」生效）", "info")
 
     def _reset(self) -> None:
-        self._theme_id = "dark"
+        self.select_theme("dark", live=False)
         self.fam_cb.setCurrentText(default_ui_font_family(set(QFontDatabase.families())))
         self.size_spin.setValue(10)
         self.log_spin.setValue(9)
@@ -1270,13 +1318,14 @@ class SettingsDialog(QDialog):
         self.csv_prec_spin.setValue(9)
         self.auto_upd_chk.setChecked(True)
         self._bg_image_path = ""
+        self._pending_bg_dir = ""
         self.bg_path_edit.clear()
         self.bg_fit_cb.setCurrentIndex(0)
         self.bg_blur_spin.setValue(0)
         self.bg_opacity_spin.setValue(85)
         self.bg_dim_spin.setValue(25)
         self.bg_win_op_spin.setValue(100)
-        self._apply()
+        self._refresh_bg_preview()
 
 
 def _sync_combo_items(
@@ -2446,6 +2495,7 @@ class UpdateDialog(QDialog):
         btns.addWidget(self.later_btn)
         btns.addWidget(self.update_btn)
         lay.addLayout(btns)
+        self._backdrop_watcher = BackdropRefreshWatcher(self)
         self.sync_theme()
 
     def sync_theme(self) -> None:

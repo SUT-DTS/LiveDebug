@@ -123,12 +123,35 @@ _BG_IMG_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 _STATIC_GLASS_PIX_CACHE: dict[tuple, QPixmap] = {}
 
 
+_FROST_THROTTLE: dict[int, tuple[tuple, int, float]] = {}
+_FROST_EPOCH: int = 1
+
+
+def _throttled_anim_bucket(key_id: int, anim_state: tuple) -> tuple[int, int]:
+    """Bump a dynamic backdrop generation at most ~12 Hz when animating, instant on wake, 0 when still."""
+    now = time.monotonic()
+    prev = _FROST_THROTTLE.get(key_id)
+    if prev is None:
+        _FROST_THROTTLE[key_id] = (anim_state, 1, now)
+        return _FROST_EPOCH, 1
+    last_state, bucket, last_ts = prev
+    if anim_state == last_state:
+        return _FROST_EPOCH, bucket
+    if (now - last_ts) >= (1.0 / 12.0):
+        bucket += 1
+        _FROST_THROTTLE[key_id] = (anim_state, bucket, now)
+    return _FROST_EPOCH, bucket
+
+
 def invalidate_backdrop_caches() -> None:
     """Clear cached rendered desktop, canvas, image, and frosted-glass pixmaps."""
+    global _FROST_EPOCH
+    _FROST_EPOCH += 1
     _BACKDROP_PIX_CACHE.clear()
     _DESKTOP_PIX_CACHE.clear()
     _BG_IMG_CACHE.clear()
     _STATIC_GLASS_PIX_CACHE.clear()
+    _FROST_THROTTLE.clear()
 
 
 def is_frosted_grab() -> bool:
@@ -137,16 +160,19 @@ def is_frosted_grab() -> bool:
 
 
 def _backdrop_state_sig(backdrop: QWidget | None) -> tuple:
-    """Return a throttled generation signature (~4 Hz for continuous animations, instant on layout changes)."""
+    """Return a layout-exact + ~12 Hz motion-throttled signature (zero churn when idle)."""
     if backdrop is None:
         return (0,)
-    t_bucket = int(time.monotonic() * 4.0)
     sig_fn = getattr(backdrop, "backdrop_sig", None)
     if callable(sig_fn):
-        return (sig_fn(t_bucket),)
+        raw_sig = sig_fn(0)
+        if isinstance(raw_sig, tuple) and len(raw_sig) == 2 and raw_sig[0] == "__split__":
+            layout_sig, anim_sig = raw_sig[1]
+            return (layout_sig, _throttled_anim_bucket(id(backdrop), anim_sig))
+        return (raw_sig, _throttled_anim_bucket(id(backdrop), (raw_sig,)))
     gen = getattr(backdrop, "_paint_gen", None)
     if isinstance(gen, int):
-        return (gen if gen <= 1 else t_bucket,)
+        return (1 if gen > 0 else 0, _throttled_anim_bucket(id(backdrop), (gen,)))
     cur_fn = getattr(backdrop, "currentWidget", None)
     if callable(cur_fn):
         cur = cur_fn()
@@ -155,12 +181,49 @@ def _backdrop_state_sig(backdrop: QWidget | None) -> tuple:
             cgen = getattr(c, "_paint_gen", 0) if c is not None else 0
             drw = getattr(cur, "drawer", None)
             dx = (drw.x(), drw.width()) if (drw is not None and drw.isVisible()) else (-1, 0)
-            return (id(cur), cgen if cgen <= 1 else t_bucket, dx)
+            return (id(cur), dx, _throttled_anim_bucket(id(backdrop), (id(cur), cgen)))
     return (0,)
 
 
 def _fast_copy_canvas_backdrop(backdrop: QWidget, src: QRect, cfg: dict | None = None) -> QPixmap | None:
-    """Copy backdrop crop directly from rendered canvas _frame_pix or desktop wallpaper pixmap."""
+    """Copy backdrop crop directly from rendered canvas _frame_pix, stage windows, or main window."""
+    stage = getattr(backdrop, "stage", None)
+    if stage is not None and isinstance(stage, QWidget):
+        fdpr = float(backdrop.devicePixelRatioF()) or 1.0
+        out = QPixmap(max(1, int(round(src.width() * fdpr))), max(1, int(round(src.height() * fdpr))))
+        out.setDevicePixelRatio(fdpr)
+        is_d = (cfg.get("theme", "dark") == "dark") if cfg else True
+        win_bg = QColor(cfg.get("win_bg", "#10131A" if is_d else "#DDE2EE")) if cfg else QColor("#10131A")
+        head_bg = QColor(cfg.get("head_bg", "#191E2B" if is_d else "#D5DBE8")) if cfg else win_bg
+        status_bg = QColor(cfg.get("status_bg", "#161B26" if is_d else "#D0D7E6")) if cfg else win_bg
+        out.fill(win_bg)
+        op = QPainter(out)
+        stage_geo = stage.geometry()
+        if src.top() < stage_geo.top():
+            op.fillRect(QRect(0, 0, src.width(), min(src.height(), stage_geo.top() - src.top())), head_bg)
+        if src.bottom() > stage_geo.bottom():
+            bot_y = max(0, stage_geo.bottom() + 1 - src.top())
+            op.fillRect(QRect(0, bot_y, src.width(), src.height() - bot_y), status_bg)
+        stage_inter = src.intersected(stage_geo)
+        if stage_inter.width() >= 2 and stage_inter.height() >= 2:
+            stage_src = stage_inter.translated(-stage_geo.topLeft())
+            st_pix = _fast_copy_canvas_backdrop(stage, stage_src, cfg=cfg)
+            if st_pix is None and stage.isVisible() and not getattr(stage, "_in_frosted_grab", False):
+                global _FROSTED_GRAB_DEPTH
+                setattr(stage, "_in_frosted_grab", True)
+                setattr(backdrop, "_in_frosted_grab", True)
+                _FROSTED_GRAB_DEPTH += 1
+                try:
+                    st_pix = stage.grab(stage_src)
+                finally:
+                    _FROSTED_GRAB_DEPTH = max(0, _FROSTED_GRAB_DEPTH - 1)
+                    setattr(stage, "_in_frosted_grab", False)
+                    setattr(backdrop, "_in_frosted_grab", False)
+            if st_pix is not None and not st_pix.isNull():
+                op.drawPixmap(stage_inter.topLeft() - src.topLeft(), st_pix)
+        op.end()
+        return out
+
     canvas = backdrop if hasattr(backdrop, "_frame_pix") else None
     mapped_src = src
     top_fill = None
@@ -1691,6 +1754,7 @@ class RightDrawerController:
         self.drawer = FrostedDrawerFrame(host, backdrop, get_cfg)
         self.drawer.setObjectName("poseDrawer")
         self.drawer.setVisible(False)
+        self._drawer_watcher = BackdropRefreshWatcher(self.drawer, backdrop=backdrop)
 
         self.toggle_btn = QPushButton(closed_label, host)
         self.toggle_btn.setObjectName("dockHandle")
@@ -1790,3 +1854,45 @@ class RightDrawerController:
         anim.finished.connect(on_done)
         self._anim = anim
         anim.start()
+
+
+class BackdropRefreshWatcher(QObject):
+    """Repaint a frosted overlay only while visible and its backdrop signature changes."""
+
+    def __init__(self, widget: QWidget, backdrop: QWidget | None = None, interval_ms: int = 80) -> None:
+        super().__init__(widget)
+        self._w = widget
+        self._backdrop = backdrop
+        self._last_sig: tuple | None = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._tick)
+        widget.installEventFilter(self)
+        if widget.isVisible():
+            self._last_sig = self._cur_sig()
+            self._timer.start()
+
+    def _cur_sig(self) -> tuple:
+        bd = self._backdrop if self._backdrop is not None else self._w.parentWidget()
+        return _backdrop_state_sig(bd)
+
+    def _tick(self) -> None:
+        if not self._w.isVisible():
+            self._timer.stop()
+            return
+        sig = self._cur_sig()
+        if sig != self._last_sig:
+            self._last_sig = sig
+            self._w.update()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self._w:
+            et = event.type()
+            if et == QEvent.Show:
+                self._last_sig = self._cur_sig()
+                if not self._timer.isActive():
+                    self._timer.start()
+            elif et in (QEvent.Hide, QEvent.Close):
+                self._timer.stop()
+                self._last_sig = None
+        return False
