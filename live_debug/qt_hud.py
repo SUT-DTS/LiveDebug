@@ -581,6 +581,7 @@ class HudWatchOverlay(QFrame):
     open_palette_requested = Signal()
     clear_plots_requested = Signal()
     open_history_requested = Signal()
+    import_csv_requested = Signal()
     export_csv_requested = Signal()
 
     EXPANDED_WIDTH = 304
@@ -715,6 +716,7 @@ class HudWatchOverlay(QFrame):
         for txt, sig in (
             ("清空", self.clear_plots_requested),
             ("历史", self.open_history_requested),
+            ("导入", self.import_csv_requested),
             ("导出", self.export_csv_requested),
         ):
             b = QPushButton(txt)

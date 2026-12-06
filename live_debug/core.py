@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .backend import _SIZES, Var, var_display_scale
+from .backend import _SIZES, Var, pack_value, var_display_scale
 
 PALETTE = [
     "#A8C7FA", "#FFB787", "#81C995", "#D0BCFF", "#7BDFF2",
@@ -929,6 +929,7 @@ class WatchItem:
     _yinit: bool = False
     last_vals: list = field(default_factory=list)
     fmt: str = "auto"
+    _offline: bool = False
 
     def __post_init__(self) -> None:
         cap = max(64, int(self.maxlen) * 2) if self.maxlen is not None else 1024
@@ -2587,3 +2588,294 @@ def export_watch_csv(
                 rows_written += 1
 
     return rows_written, "原始无损"
+
+
+_CSV_TIME_RE = re.compile(r"^(?:time|timestamp|t|时间)\s*[\(\[]?(ms|us|s)?[\)\]]?$")
+_CSV_VEC_RE = re.compile(r"^(.+?)\[(\d+)\]$")
+_CSV_INT_RE = re.compile(r"^-?\d+$")
+_CSV_ENUM_RE = re.compile(r"^.+?\((-?(?:0x[0-9a-fA-F]+|0b[01]+|\d+))\)$")
+
+
+def _read_csv_text_lines(path: Path) -> list[str]:
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return path.read_text(encoding=enc).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def _detect_csv_delimiter(sample_line: str) -> str:
+    for delim in ("\t", ";", ","):
+        if delim in sample_line and (delim != "," or "," in sample_line):
+            if delim == "\t" and sample_line.count("\t") >= sample_line.count(","):
+                return "\t"
+            if delim == ";" and "," not in sample_line:
+                return ";"
+    return ","
+
+
+def _classify_csv_time_col(name: str) -> float | None:
+    low = (name or "").strip().lower()
+    if not low:
+        return None
+    if low in ("time_ms", "timestamp_ms", "ms"):
+        return 1e-3
+    if low in ("time_us", "timestamp_us", "us"):
+        return 1e-6
+    if low in ("time_s", "timestamp", "time", "t", "时间"):
+        return 1.0
+    m = _CSV_TIME_RE.fullmatch(low)
+    if not m:
+        return None
+    unit = m.group(1) or "s"
+    if unit == "ms":
+        return 1e-3
+    if unit == "us":
+        return 1e-6
+    return 1.0
+
+
+def _is_csv_index_col(name: str) -> bool:
+    return (name or "").strip().lower() in ("index", "idx", "#", "sample", "样本")
+
+
+def _parse_csv_cell(text: str) -> tuple[float | int, bool] | None:
+    s = (text or "").strip()
+    if not s or s.lower() in ("nan", "na", "null", "none", "--", "inf", "-inf"):
+        return None
+    sl = s.lower()
+    if sl.startswith(("0x", "-0x")):
+        try:
+            return int(s, 16), True
+        except ValueError:
+            return None
+    if sl.startswith(("0b", "-0b")):
+        try:
+            return int(s, 2), True
+        except ValueError:
+            return None
+    if _CSV_INT_RE.fullmatch(s):
+        try:
+            return int(s, 10), True
+        except ValueError:
+            return None
+    em = _CSV_ENUM_RE.fullmatch(s)
+    if em:
+        inner = em.group(1)
+        try:
+            return int(inner, 0), True
+        except ValueError:
+            pass
+    try:
+        fv = float(s)
+        if math.isfinite(fv):
+            return fv, False
+    except ValueError:
+        pass
+    return None
+
+
+def _pick_scalar_int_dtype(vals: Sequence[int]) -> str:
+    lo = min(vals)
+    hi = max(vals)
+    if 0 <= lo and hi <= 0xFFFF_FFFF:
+        return "u32"
+    if -0x8000_0000 <= lo and hi <= 0x7FFF_FFFF:
+        return "i32"
+    return "i64"
+
+
+def import_watch_csv(
+    path: str | Path,
+    palette: Sequence[str] = PALETTE,
+    maxlen: int | None = None,
+) -> tuple[list[WatchItem], dict]:
+    """Import recorded CSV/TSV samples into offline ``WatchItem`` channels for replay & analysis."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"未找到 CSV 文件: {p}")
+    lines = _read_csv_text_lines(p)
+    content_lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith(("#", "//"))]
+    if not content_lines:
+        raise ValueError("CSV 文件为空或缺少有效表头")
+
+    delim = _detect_csv_delimiter(content_lines[0])
+    rows = list(csv.reader(content_lines, delimiter=delim))
+    headers = [h.strip() for h in rows[0]]
+    if not any(headers):
+        raise ValueError("CSV 表头为空")
+
+    time_col: int | None = None
+    time_scale = 1.0
+    idx_col: int | None = None
+    data_cols: list[tuple[int, str]] = []
+    for ci, h in enumerate(headers):
+        if not h:
+            continue
+        ts_scale = _classify_csv_time_col(h) if time_col is None else None
+        if ts_scale is not None:
+            time_col = ci
+            time_scale = ts_scale
+            continue
+        if idx_col is None and _is_csv_index_col(h):
+            idx_col = ci
+            continue
+        data_cols.append((ci, h))
+
+    if not data_cols:
+        raise ValueError("CSV 中未找到可导入的数据列")
+
+    # Group contiguous name[0..k-1] columns back into vector WatchItems for 3D Pose & XY replay
+    vec_candidates: dict[str, dict[int, int]] = {}
+    for ci, name in data_cols:
+        m = _CSV_VEC_RE.fullmatch(name)
+        if m:
+            vec_candidates.setdefault(m.group(1), {})[int(m.group(2))] = ci
+
+    grouped_bases: set[str] = set()
+    for base, idx_map in vec_candidates.items():
+        if len(idx_map) >= 2 and all(k in idx_map for k in range(len(idx_map))):
+            grouped_bases.add(base)
+
+    logical_specs: list[tuple[str, list[int]]] = []
+    emitted_bases: set[str] = set()
+    for ci, name in data_cols:
+        m = _CSV_VEC_RE.fullmatch(name)
+        if m and m.group(1) in grouped_bases:
+            base = m.group(1)
+            if base not in emitted_bases:
+                emitted_bases.add(base)
+                idx_map = vec_candidates[base]
+                logical_specs.append((base, [idx_map[k] for k in range(len(idx_map))]))
+        else:
+            logical_specs.append((name, [ci]))
+
+    # Parse timestamps and numeric cells
+    raw_times: list[float] = []
+    parsed_rows: list[list[str]] = []
+    last_t = 0.0
+    t_epoch_bias: float | None = None
+    time_source = (
+        f"{headers[time_col]} 列"
+        if time_col is not None
+        else ("Index 合成时基 (100 Hz)" if idx_col is not None else "行序合成时基 (100 Hz)")
+    )
+
+    for row_num, raw_r in enumerate(rows[1:]):
+        if not raw_r or not any(cell.strip() for cell in raw_r):
+            continue
+        if time_col is not None:
+            t_cell = raw_r[time_col] if time_col < len(raw_r) else ""
+            parsed_t = _parse_csv_cell(t_cell)
+            if parsed_t is None:
+                continue
+            tv = float(parsed_t[0]) * time_scale
+            if t_epoch_bias is None:
+                t_epoch_bias = tv if abs(tv) >= 1_000_000.0 else 0.0
+            tv -= t_epoch_bias
+        elif idx_col is not None and idx_col < len(raw_r):
+            parsed_idx = _parse_csv_cell(raw_r[idx_col])
+            tv = (float(parsed_idx[0]) * 0.01) if parsed_idx is not None else (len(parsed_rows) * 0.01)
+        else:
+            tv = len(parsed_rows) * 0.01
+
+        if raw_times and tv < last_t:
+            tv = last_t
+        last_t = tv
+        raw_times.append(tv)
+        parsed_rows.append(raw_r)
+
+    if not parsed_rows:
+        raise ValueError("CSV 文件中无有效数据行")
+
+    col_palette = list(palette) or PALETTE
+    items: list[WatchItem] = []
+    for var_name, col_indices in logical_specs:
+        count = len(col_indices)
+        if count == 1:
+            ci = col_indices[0]
+            samples_t: list[float] = []
+            samples_v: list[float | int] = []
+            all_int = True
+            for tv, raw_r in zip(raw_times, parsed_rows):
+                if ci >= len(raw_r):
+                    continue
+                parsed = _parse_csv_cell(raw_r[ci])
+                if parsed is None:
+                    continue
+                val, is_i = parsed
+                samples_t.append(tv)
+                samples_v.append(val)
+                if not is_i:
+                    all_int = False
+            if not samples_v:
+                continue
+            dtype = _pick_scalar_int_dtype([int(x) for x in samples_v]) if all_int else "f64"
+            esize = _SIZES[dtype]
+            var = Var(var_name, 0, esize, dtype, 1)
+            item = WatchItem(
+                var=var,
+                color=col_palette[len(items) % len(col_palette)],
+                maxlen=maxlen,
+                _offline=True,
+            )
+            for tv, val in zip(samples_t, samples_v):
+                item.append_sample(tv, [int(val) if all_int else float(val)], b"")
+        else:
+            samples_t = []
+            samples_vec: list[list[float]] = []
+            last_comp: list[float | None] = [None] * count
+            for tv, raw_r in zip(raw_times, parsed_rows):
+                row_parsed: list[float | None] = []
+                any_hit = False
+                for j, ci in enumerate(col_indices):
+                    cell = raw_r[ci] if ci < len(raw_r) else ""
+                    parsed = _parse_csv_cell(cell)
+                    if parsed is not None:
+                        v = float(parsed[0])
+                        last_comp[j] = v
+                        row_parsed.append(v)
+                        any_hit = True
+                    else:
+                        row_parsed.append(last_comp[j])
+                if not any_hit or any(v is None for v in row_parsed):
+                    continue
+                samples_t.append(tv)
+                samples_vec.append([float(v) for v in row_parsed])
+            if not samples_vec:
+                continue
+            var = Var(var_name, 0, _SIZES["f64"] * count, "f64", count)
+            item = WatchItem(
+                var=var,
+                color=col_palette[len(items) % len(col_palette)],
+                maxlen=maxlen,
+                _offline=True,
+            )
+            for tv, vec in zip(samples_t, samples_vec):
+                item.append_sample(tv, vec, b"")
+
+        if item.last_vals:
+            try:
+                item.last_raw = pack_value(item.var, item.last_vals)
+            except Exception:  # noqa: BLE001
+                item.last_raw = b""
+        items.append(item)
+
+    if not items:
+        raise ValueError("CSV 文件中未解析出有效数值列")
+
+    bounds = watch_time_bounds(items)
+    t_min, t_max = bounds if bounds is not None else (0.0, 0.0)
+    duration = max(0.0, t_max - t_min)
+    est_hz = ((len(parsed_rows) - 1) / duration) if (len(parsed_rows) >= 2 and duration > 1e-9) else 0.0
+    meta = {
+        "rows": len(parsed_rows),
+        "vars": len(items),
+        "t_min": float(t_min),
+        "t_max": float(t_max),
+        "duration": float(duration),
+        "est_hz": float(est_hz),
+        "time_source": time_source,
+    }
+    return items, meta

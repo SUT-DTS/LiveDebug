@@ -621,6 +621,7 @@ class HistoryDialog(QDialog):
         get_watch: Callable[[], list[WatchItem]],
         get_disp_hz: Callable[[], float],
         on_export_csv: Callable[[], None],
+        on_import_csv: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("历史数据")
@@ -648,13 +649,18 @@ class HistoryDialog(QDialog):
         ref_b = QPushButton("刷新")
         ref_b.setAutoDefault(False)
         ref_b.clicked.connect(self.refresh_table)
+        top.addWidget(ref_b)
+        if on_import_csv is not None:
+            imp_b = QPushButton("导入 CSV")
+            imp_b.setAutoDefault(False)
+            imp_b.clicked.connect(on_import_csv)
+            top.addWidget(imp_b)
         csv_b = QPushButton("导出 CSV")
         csv_b.setObjectName("primary")
         csv_b.setAutoDefault(False)
         csv_b.clicked.connect(on_export_csv)
         self.info_lbl = QLabel("")
         self.info_lbl.setObjectName("muted")
-        top.addWidget(ref_b)
         top.addWidget(csv_b)
         top.addWidget(self.info_lbl, 1)
         lay.addLayout(top)

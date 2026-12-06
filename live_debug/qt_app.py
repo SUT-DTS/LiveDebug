@@ -69,6 +69,7 @@ from .core import (
     WatchItem,
     build_initial_config,
     export_watch_csv,
+    import_watch_csv,
     resolve_var,
     save_config,
     values_at,
@@ -78,6 +79,7 @@ from .qt_theme import (
     MONO_FONT_FALLBACK_CSS,
     add_themed_submenu,
     apply_qt_palette,
+    ask_open_file,
     ask_save_file,
     build_qss,
     ensure_popup_filter,
@@ -330,6 +332,7 @@ class LiveDebugMainWindow(QWidget):
         self.hud.open_palette_requested.connect(self._open_symbol_palette)
         self.hud.clear_plots_requested.connect(self._clear_plots)
         self.hud.open_history_requested.connect(self._open_history)
+        self.hud.import_csv_requested.connect(self._import_csv)
         self.hud.export_csv_requested.connect(self._export_csv)
         outer.addWidget(self.stage, 1)
 
@@ -711,6 +714,8 @@ class LiveDebugMainWindow(QWidget):
         menu.addSeparator()
         menu.addAction("🔧 外设寄存器 (SVD)", lambda: self._spawn_component("svd"))
         menu.addAction("🧱 内存监视 (Hex)", lambda: self._spawn_component("mem"))
+        menu.addSeparator()
+        menu.addAction("📂 导入 CSV 数据回放…", self._import_csv)
         if len(self.stage.windows) >= 1:
             menu.addSeparator()
             tmenu = add_themed_submenu(menu, "📐 窗口分屏整理", self.cfg)
@@ -1695,14 +1700,27 @@ class LiveDebugMainWindow(QWidget):
             else:
                 color = PALETTE[self._color_idx % len(PALETTE)]
                 self._color_idx += 1
-                self.watch.append(
-                    WatchItem(
-                        var=var,
-                        color=color,
-                        maxlen=None if not self._use_archive() else self._hist_limit(),
-                        is_sub=True,
-                    )
+                sub_item = WatchItem(
+                    var=var,
+                    color=color,
+                    maxlen=None if not self._use_archive() else self._hist_limit(),
+                    is_sub=True,
                 )
+                if "[" in var.name and var.name.endswith("]"):
+                    p_base, p_idx_s = var.name.rsplit("[", 1)
+                    try:
+                        comp_i = int(p_idx_s[:-1])
+                    except ValueError:
+                        comp_i = -1
+                    parent_w = next((w for w in self.watch if w.var.name == p_base), None)
+                    if parent_w is not None and getattr(parent_w, "_offline", False) and 0 <= comp_i < parent_w.var.count:
+                        sub_item._offline = True
+                        pts_t = parent_w.times_view()
+                        pvs = parent_w.values_view()
+                        if pvs is not None and comp_i < pvs.shape[1]:
+                            for ti, pv_row in zip(pts_t, pvs):
+                                sub_item.append_sample(float(ti), [float(pv_row[comp_i])], b"")
+                self.watch.append(sub_item)
                 added = True
                 action = f"+ {var.name}"
         if added and not var.is_struct:
@@ -1873,13 +1891,19 @@ class LiveDebugMainWindow(QWidget):
                         f"{sw.short_tag} · 设为 Y 轴",
                         lambda _chk=False, view=xv, vn=var.name: view.set_y_var(vn),
                     )
-        if added_plot_sub:
+        can_mem = bool(var.addr > 0 or var.is_ptr or var.is_dynamic_ptr)
+        if added_plot_sub and can_mem:
             menu.addSeparator()
-        menu.addAction("🧱 在内存监视中查看", lambda _chk=False, v=var: self._inspect_var_memory(v))
+        if can_mem:
+            menu.addAction("🧱 在内存监视中查看", lambda _chk=False, v=var: self._inspect_var_memory(v))
         if var.is_ptr and not var.is_dynamic_ptr:
             menu.addAction("📍 查看指针自身地址", lambda _chk=False, v=var: self._jump_to_memory(v.addr, v.name))
 
     def _write_var_value(self, var: Var, text: str) -> None:
+        item_hit = self._get_watch_item(var.name)
+        if item_hit is not None and getattr(item_hit, "_offline", False):
+            show_message_box(self, "information", "提示", "离线导入的 CSV 变量仅供回放分析，不支持写入目标内存")
+            return
         if self.backend is None or not self.backend.connected:
             show_message_box(self, "information", "提示", "请先连接设备")
             return
@@ -2481,14 +2505,30 @@ class LiveDebugMainWindow(QWidget):
         self.conn_btn.style().polish(self.conn_btn)
         self._update_status_bar()
 
+    def _live_watch_vars_locked(self) -> tuple[list[Var], list[tuple[str, Var]]]:
+        """Return live (non-offline) watch roots and expanded HUD children."""
+        offline_names = {w.var.name for w in self.watch if getattr(w, "_offline", False)}
+        roots = [
+            w.var for w in self.watch
+            if w.var.total_bytes > 0 and w.var.name not in offline_names
+        ]
+        root_names = {v.name for v in roots}
+        child_pairs = [
+            (cid, v) for cid, v in self._child_vars.items()
+            if cid not in root_names and v.total_bytes > 0
+            and not any(
+                cid == off or cid.startswith(off + "[") or cid.startswith(off + ".")
+                for off in offline_names
+            )
+        ]
+        return roots, child_pairs
+
     def _snapshot_read_plan(
         self,
     ) -> tuple[tuple, list[Var], list[Var], list[Var], set[str], set[str], list[ReadRegion]]:
         with self._state_lock:
-            roots = [w.var for w in self.watch if w.var.total_bytes > 0]
-            root_names = {v.name for v in roots}
-            child_pairs = [(cid, v) for cid, v in self._child_vars.items()
-                           if cid not in root_names and v.total_bytes > 0]
+            roots, child_pairs = self._live_watch_vars_locked()
+        root_names = {v.name for v in roots}
         child_names = {cid for cid, _ in child_pairs}
         all_vars = roots + [v for _, v in child_pairs]
         static_vars = [v for v in all_vars if not v.is_dynamic_ptr]
@@ -2641,15 +2681,15 @@ class LiveDebugMainWindow(QWidget):
                         continue
 
                 with self._state_lock:
+                    roots, child_pairs = self._live_watch_vars_locked()
                     cur_key = tuple(
-                        (w.var.name, w.var.addr, w.var.total_bytes, w.var.deref_offsets,
-                         w.var.ptr_root, w.var.bit_offset, w.var.bit_size)
-                        for w in self.watch if w.var.total_bytes > 0
+                        (v.name, v.addr, v.total_bytes, v.deref_offsets,
+                         v.ptr_root, v.bit_offset, v.bit_size)
+                        for v in roots
                     ) + tuple(
                         (cid, v.addr, v.total_bytes, v.deref_offsets,
                          v.ptr_root, v.bit_offset, v.bit_size)
-                        for cid, v in self._child_vars.items()
-                        if cid not in {w.var.name for w in self.watch} and v.total_bytes > 0
+                        for cid, v in child_pairs
                     )
                 if cur_key != cached_key:
                     (
@@ -3081,12 +3121,94 @@ class LiveDebugMainWindow(QWidget):
                     self.wave_view.canvas.display_hz if self.wave_view is not None else float(self.cfg.get("default_wave_hz", 200))
                 ),
                 on_export_csv=self._export_csv,
+                on_import_csv=self._import_csv,
             )
         else:
             self._hist_dlg.refresh_vars()
             self._hist_dlg.refresh_table()
         self._hist_dlg.show()
         self._hist_dlg.raise_()
+
+    def import_csv_path(self, path: str | Path) -> list[WatchItem]:
+        """Load offline CSV/TSV samples into watch channels and open the Time Machine bar."""
+        items, meta = import_watch_csv(
+            path,
+            palette=PALETTE,
+            maxlen=None if not self._use_archive() else self._hist_limit(),
+        )
+        if self._running:
+            self._stop_polling()
+        self._exit_replay(hide_bar=True)
+        self._pose_var_cache.clear()
+        self._child_last_vals.clear()
+        self._child_vars.clear()
+        with self._state_lock:
+            self.watch = list(items)
+        self._color_idx = len(items)
+
+        wave_views = self._all_views(WaveView)
+        if not wave_views:
+            sw_wave = self._spawn_component("wave")
+            if isinstance(sw_wave.content, WaveView):
+                wave_views = [sw_wave.content]
+        imported_names = [it.var.name for it in items]
+        dur = max(0.0, float(meta.get("duration", 0.0)))
+        for wv in wave_views:
+            wv.canvas.selected_vars = list(imported_names)
+            wv.canvas.channel_subplot.clear()
+            wv.canvas.channel_norm.clear()
+            wv.canvas.clear_markers()
+            wv.canvas.clear_fit_overlays()
+            wv.canvas.reset_view()
+            if dur > 600.0:
+                wv.fit_chk.setChecked(True)
+            else:
+                wv.fit_chk.setChecked(False)
+                span = max(0.2, min(600.0, dur * 1.04))
+                wv.canvas.win_secs = span
+                wv._sync_win_spin(span)
+
+        for fv in self._all_views(FFTView):
+            fv.canvas.selected_vars = imported_names[:4]
+            fv.refresh_var_list()
+            fv.canvas.reset_view()
+
+        for pv in self._all_views(PoseView):
+            pv.obj_trails.clear()
+
+        self._sync_hud_and_views()
+        by_name = {w.var.name: (w.last_vals, w.last_raw) for w in self.watch if w.last_vals or w.last_raw}
+        if by_name:
+            self.hud.update_values(by_name, [])
+        if self._hist_dlg is not None:
+            self._hist_dlg.refresh_vars()
+            self._hist_dlg.refresh_table()
+
+        self._show_replay_bar()
+        if not self._backend_connected():
+            self._status_text = f"已导入 CSV · {Path(path).name}"
+        self._update_status_bar()
+        self._log(
+            f"导入 CSV: {Path(path).name} ({meta['vars']} 变量 · {meta['rows']} 行 · {meta['time_source']})",
+            "ok",
+        )
+        return items
+
+    def _import_csv(self) -> None:
+        path = ask_open_file(
+            self,
+            "导入 CSV 采样数据",
+            self._last_dir("csv"),
+            "CSV / TSV (*.csv *.tsv *.txt);;所有文件 (*)",
+        )
+        if not path:
+            return
+        self._remember_dir(path, "csv")
+        try:
+            self.import_csv_path(path)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"导入 CSV 失败: {exc}", "error")
+            show_message_box(self, "warning", "导入 CSV 失败", str(exc))
 
     def _export_csv(self) -> None:
         items = [w for w in self.watch if not w.var.is_struct]
