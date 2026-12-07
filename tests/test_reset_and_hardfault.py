@@ -201,6 +201,61 @@ class TestJLinkResetAndFaultRead(unittest.TestCase):
             else:
                 sys.modules["pylink"] = old
 
+    def test_jlink_device_suffix_normalization_and_cleanup_on_failure(self) -> None:
+        from live_debug.qt_dialogs import TargetPopover
+
+        mod, fake_jl, _state = self._build_fake_pylink(regs_by_name={}, mem_map={})
+        # Simulate SEGGER rejecting full ST ordering code STM32H723VGT6 while accepting STM32H723VG
+        def _get_idx(name: str) -> int:
+            if name in ("STM32H723VG", "STM32H743VI", "STM32F407IG"):
+                return 11594
+            raise RuntimeError("Unsupported device selected.")
+
+        fake_jl.get_device_index.side_effect = _get_idx
+        old = sys.modules.get("pylink")
+        sys.modules["pylink"] = mod
+        try:
+            be = JLinkBackend(device="STM32H723VGT6", speed_khz=4000)
+            self.assertTrue(be.connect(mode="attach"))
+            self.assertEqual(be.device, "STM32H723VG")
+            fake_jl.connect.assert_called_with("STM32H723VG")
+            be.disconnect()
+
+            # Failed connect() must close opened USB probe instead of leaking handles
+            fake_jl.close.reset_mock()
+            fake_jl.connect.side_effect = RuntimeError("Cannot connect to target")
+            be2 = JLinkBackend(device="STM32H723VG", speed_khz=4000)
+            with self.assertRaises(RuntimeError) as ctx:
+                be2.connect(mode="attach")
+            self.assertIn("STM32H723VG", str(ctx.exception))
+            self.assertEqual(fake_jl.close.call_count, 1)
+            self.assertFalse(be2.connected)
+
+            # TargetPopover presets should use SEGGER-recognized device names
+            from PySide6.QtWidgets import QWidget
+
+            app = _ensure_app()
+            host = QWidget()
+            pop = TargetPopover(
+                host,
+                lambda: {"elf": "", "device": "STM32H723VG", "speed": 4000, "poll_ms": 1.0, "mock": False},
+                lambda _s: None,
+                lambda _k: "",
+                lambda _p, _k="elf": None,
+            )
+            items = [pop.dev_cb.itemText(i) for i in range(pop.dev_cb.count())]
+            self.assertIn("STM32H723VG", items)
+            self.assertIn("STM32H743VI", items)
+            self.assertNotIn("STM32H723VGT6", items)
+            pop.close()
+            host.close()
+            app.processEvents()
+        finally:
+            if old is None:
+                sys.modules.pop("pylink", None)
+            else:
+                sys.modules["pylink"] = old
+
 
 class TestHardFaultDecoderAndMainWindow(unittest.TestCase):
     def setUp(self) -> None:

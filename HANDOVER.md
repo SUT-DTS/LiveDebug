@@ -83,14 +83,14 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **34,078 行 Python 代码**（核心包 **27,636** 行 + 测试 **6,442** 行）。
+目前 `live_debug/` 与 `tests/` 合计 **34,179 行 Python 代码**（核心包 **27,682** 行 + 测试 **6,497** 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
 | 文件 | 行数 | 核心职责与主要类/符号 |
 | :--- | :---: | :--- |
 | [core.py](live_debug/core.py) | 3036 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容、含 `recent_svds`/`recent_projects`/`auto_reload_elf`）；DWARF 展开 `children_of`/`resolve_var` 与共用精炼 `refine_vars_with_dwarf`；`WatchItem`（含 `_offline`/`_missing_sym` 标记、环形+归档+金字塔+`set_display_format`）；`decimate_watch_item`；时光机历史查找 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合；CSV 导出/导入与 `.livedebug` 便携工程读写 `save_project_file`/`load_project_file` |
-| [backend.py](live_debug/backend.py) | 1878 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`、`trigger_mock_fault`/`reset_core` 与 `_seed_demo_peripherals()` 模拟 `RCC`/`GPIOA`/`TIM1`/`USART1`）与 Windows/Linux `JLinkBackend`（HSS + SWD + MMIO 边界保护 + `halt_core`/`resume_core`/`reset_core`/`read_fault_context`） |
+| [backend.py](live_debug/backend.py) | 1924 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`、`trigger_mock_fault`/`reset_core` 与 `_seed_demo_peripherals()` 模拟 `RCC`/`GPIOA`/`TIM1`/`USART1`）与 Windows/Linux `JLinkBackend`（HSS + SWD + MMIO 边界保护 + STM32 封装后缀自动归一化/连接失败自动释放 USB 句柄 + `halt_core`/`resume_core`/`reset_core`/`read_fault_context`） |
 | [elfsyms.py](live_debug/elfsyms.py) | 657 | `Symbol`、`TypeNode`、`CodeLocation`、`CodeResolver`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`load_code_resolver`/`resolve_code_addresses`（`SHF_EXECINSTR` + Thumb 位掩码 + DWARF2–5 行号）、`infer_dtype` |
 | [fault.py](live_debug/fault.py) | 520 | `#15` Cortex-M HardFault 一键诊断核心：`MOCK_FAULT_SCENARIOS`、`FaultFinding`、`FaultReport`、`analyze_fault_snapshot()`、`format_fault_report()`，解码 `HFSR`/`MMFSR`/`BFSR`/`UFSR`、`MMFAR`/`BFAR` 地址区段与邻近变量匹配、堆叠 `PC`/`LR` 及栈回溯候选地址源码定位 |
 | [svd.py](live_debug/svd.py) | 881 | 标准 CMSIS-SVD XML 解析器（`SvdDevice`/`SvdPeripheral`/`SvdRegister`/`SvdField`/`parse_svd_xml`/`load_svd_file`，支持 `derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 与枚举解码）、`discover_svd_files` 本机 STM32CubeIDE/Ozone 自动发现（跳过 `<256B` 内核占位符、按最近使用与芯片型号排序）、位域 RMW 编解码及内置 `build_mock_svd_device()` |
@@ -120,7 +120,7 @@
 | [test_mesh3mf.py](tests/test_mesh3mf.py) | 129 | 3MF 解析与顶点聚类抽稀、缓存逻辑 |
 | [test_pose.py](tests/test_pose.py) | 84 | 欧拉角/四元数矩阵转换与姿态绑定 |
 | [test_project_and_elf_reload.py](tests/test_project_and_elf_reload.py) | 409 | `#17` 真实 GCC DWARF-4 ELF 防抖自动热重载（地址搬迁、结构体成员偏移变化、缺失符号停止读取、恢复重新挂接）与 `.livedebug` 相对路径移植/Profile 切换集成测试 |
-| [test_reset_and_hardfault.py](tests/test_reset_and_hardfault.py) | 323 | `#15` 真实 GCC DWARF-4/DWARF-5 ELF 代码行号解析（含 Thumb 位掩码）、J-Link `Reset & Run`/`Reset & Halt`、`read_fault_context` 栈帧展开与健康自动恢复、全异常位解码及主窗工作流与跳转内存 |
+| [test_reset_and_hardfault.py](tests/test_reset_and_hardfault.py) | 378 | `#15` 真实 GCC DWARF-4/DWARF-5 ELF 代码行号解析（含 Thumb 位掩码）、J-Link `Reset & Run`/`Reset & Halt`、`read_fault_context` 栈帧展开与健康自动恢复、全异常位解码、STM32 型号后缀归一化及失败释放 USB 句柄回归验证 |
 | [test_sampling_engine.py](tests/test_sampling_engine.py) | 249 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义 |
 | [test_svd_and_mem.py](tests/test_svd_and_mem.py) | 554 | `#16` SVD 解析（`derivedFrom`/`<dim>`/`cluster`/3 种位域/`readAction`）、`discover_svd_files` 发现与匹配优先级、下拉切换与取消回滚、`SvdPeripheralView` MMIO 安全读与 RMW 写回、`MemoryHexView` 多位宽/delta 高亮/单元写回/`.bin`&`.txt` 导出，及主窗集成测试 |
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
@@ -145,7 +145,8 @@
 11. `3387587` / `239a0d4`：完成 **`#18` 波形 ↔ 3D 姿态「时间轴双向同步回放（时光机）」**，随后重塑为暂停/停止自动弹收矢量回放栏、修复顶边选框拖影残留与 12 套主题切换下 HUD 胶囊/设置窗毛玻璃同步问题
 12. `c009385` / `549c496`：完成 **`#16` CMSIS-SVD 外设寄存器视图 & 原始 Memory Hex Dump**；随后将 SVD 升级为自动扫描本机 STM32CubeIDE/Ozone `.svd` + 最近记录 + 型号匹配的下拉/导入选择与双行工具栏，并根治非画布子窗引发的同窗 `stage.grab()` 递归重绘及 `WorkspaceSubWindow` `snap_zone="full"` 设置 `WA_OpaquePaintEvent=True` 导致的标题栏/边距残影花屏问题
 13. `07d7632` / `2fb598e`：完整交付 **`#17`（CSV 离线导入与全视图时光机回放 + ELF 自动防抖热重载 + 便携 `.livedebug` 多工程配置）**，支持重编译后自动迁移动态观测地址/DWARF 子成员、跨目录相对路径工程分享与 `--project` 启动恢复
-14. 本轮提交：完成 **`#15`（MCU Reset Run/Halt + ARM Cortex-M HardFault 一键诊断与 ELF/DWARF 源码定位）**，并根治关闭主窗缺少 `WA_DeleteOnClose` 时后台采集线程触发 Python GC 跨线程析构 C++ `QWidget` 导致的 `SIGSEGV` 竞态问题
+14. `0bde58d`：完成 **`#15`（MCU Reset Run/Halt + ARM Cortex-M HardFault 一键诊断与 ELF/DWARF 源码定位）**，并根治关闭主窗缺少 `WA_DeleteOnClose` 时后台采集线程触发 Python GC 跨线程析构 C++ `QWidget` 导致的 `SIGSEGV` 竞态问题
+15. 本轮提交：修复 `TargetPopover` 预置型号与 SEGGER 芯片库命名不匹配问题（`STM32H723VG`/`STM32H743VI`），并在 `JLinkBackend` 增加 STM32 封装后缀自动归一化及连接失败时自动释放 USB 句柄，避免反复报错锁定探针
 
 ---
 
@@ -230,7 +231,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **103 项** 自动化测试通过（`Ran 103 tests in 81.998s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
+- 最近一次实测已确认全部 **104 项** 自动化测试通过（`Ran 104 tests in 81.198s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实 J-Link 硬件端到端联调**：`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径、真芯片 `halt_core()` / `R15 PC` 读取 / `resume_core()`（`jlink.restart()`）/`reset_core()`/`read_fault_context()`、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。

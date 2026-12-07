@@ -260,8 +260,8 @@ class TargetPopover(QDialog):
         self.dev_cb.setEditable(True)
         self.dev_cb.addItems([
             "STM32F407IG", "STM32F407VG", "STM32F427IG",
-            "STM32F103C8", "STM32F103ZE", "STM32H723VGT6",
-            "STM32H743VIT6", "Cortex-M4", "Cortex-M7",
+            "STM32F103C8", "STM32F103ZE", "STM32H723VG",
+            "STM32H743VI", "Cortex-M4", "Cortex-M7",
         ])
         self.dev_cb.setCurrentText(st["device"])
         form.addRow("目标芯片", self.dev_cb)

@@ -1422,6 +1422,44 @@ class JLinkBackend:
                 return None
         return None
 
+    @staticmethod
+    def _device_candidates(device: str) -> list[str]:
+        raw = str(device or "").strip()
+        if not raw:
+            return []
+        out = [raw]
+        base = re.sub(r"TR$", "", raw.upper())
+        # STM32 ordering codes often carry trailing package/temp suffixes (e.g. T6/U6/Hx)
+        # while SEGGER J-Link's device table indexes the base family+flash name (e.g. STM32H723VG).
+        m_upper = re.match(r"^(STM32[A-Z0-9]{4,}[A-Z][0-9A-Z])(?:[A-Z][0-9A-Z])$", base)
+        if m_upper and m_upper.group(1) not in out:
+            out.append(m_upper.group(1))
+        m_mixed = re.match(r"^(STM32[A-Z0-9]{4,}[A-Z][0-9A-Z])[A-Z][0-9xX][A-Z0-9]?$", raw)
+        if m_mixed and m_mixed.group(1) not in out:
+            out.append(m_mixed.group(1))
+        return out
+
+    @classmethod
+    def _resolve_device_name(cls, jlink, device: str) -> str:
+        cands = cls._device_candidates(device)
+        if not cands:
+            return device
+        get_idx = getattr(jlink, "get_device_index", None)
+        if not callable(get_idx):
+            return cands[0]
+        saw_int = False
+        for cand in cands:
+            try:
+                idx = get_idx(cand)
+            except Exception:  # noqa: BLE001
+                saw_int = True
+                continue
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                saw_int = True
+                if idx > 0:
+                    return cand
+        return cands[0] if not saw_int else cands[-1]
+
     def connect(self, mode: str = "attach") -> bool:
         """mode: download = 连接后复位运行；attach = 只连接，不复位目标。"""
         import pylink
@@ -1431,6 +1469,7 @@ class JLinkBackend:
             try:
                 self._jlink.open()
             except Exception as exc:
+                self._jlink = None
                 raise RuntimeError(
                     "找不到 J-Link 探针：请确认 J-Link 已用 USB 线插入电脑，且已安装 "
                     "SEGGER J-Link 软件包（终端里 JLinkExe 能运行）。\n"
@@ -1442,11 +1481,13 @@ class JLinkBackend:
             except Exception:
                 self._probe = "已识别"
 
+            target_device = self._resolve_device_name(self._jlink, self.device)
             try:
                 tif = getattr(pylink.enums.JLinkInterfaces, self.tif.upper(), pylink.enums.JLinkInterfaces.SWD)
                 self._jlink.set_tif(tif)
                 self._jlink.set_speed(self.speed_khz)
-                self._jlink.connect(self.device)
+                self._jlink.connect(target_device)
+                self.device = target_device
             except Exception as exc:
                 try:
                     vt = float(self._jlink.hardware_status.VTarget)
@@ -1463,13 +1504,18 @@ class JLinkBackend:
                         "请拔插 J-Link USB 线重启探针后再连接！\n"
                     )
                 _ = low_mem
+                try:
+                    self.disconnect()
+                except Exception:  # noqa: BLE001
+                    self._connected = False
+                    self._jlink = None
                 raise RuntimeError(
                     f"J-Link 探针正常（{self._probe}），但连不上目标芯片。\n"
-                    f"填写的器件名: {self.device}\n{vt_txt}\n{mem_hint}"
+                    f"填写的器件名: {target_device}\n{vt_txt}\n{mem_hint}"
                     "请按顺序检查：\n"
                     "1) SWDIO 接 PA13、SWCLK 接 PA14、GND 共地，杜邦线接触良好；\n"
-                    "2) 目标板已上电；\n"
-                    "3) 器件名与芯片一致（本项目 .ioc 显示 STM32F407I(E-G)Hx，建议填 STM32F407IG）；\n"
+                    "2) 目标板已上电（且若正在用 CubeIDE/OpenOCD 调试请先停止占用）；\n"
+                    "3) 器件名需与 SEGGER J-Link 数据库一致（STM32 请去掉尾部封装/温区后缀，例如填 STM32H723VG 或 STM32F407IG）；\n"
                     "4) 固件若禁用了 SWD 引脚或芯片被复位卡死，按住板子复位键再点连接；\n"
                     "5) 用 JLinkExe 输入 connect 看完整报错（KB: https://kb.segger.com/J-Link_Troubleshooting）。\n"
                     f"原始错误: {exc}"
