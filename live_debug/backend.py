@@ -766,9 +766,144 @@ class Backend(Protocol):
     def tick(self) -> None: ...
     def halt_core(self) -> tuple[bool, str]: ...
     def resume_core(self) -> bool: ...
+    def reset_core(self, halt: bool = False) -> tuple[bool, str]: ...
     def is_halted(self) -> bool: ...
+    def read_fault_context(self, scenario: str = "") -> dict: ...
     @property
     def connected(self) -> bool: ...
+
+
+_SCB_BASE = 0xE000_ED00
+_SCB_REG_OFFSETS: tuple[tuple[str, int], ...] = (
+    ("CPUID", 0x00),
+    ("ICSR", 0x04),
+    ("VTOR", 0x08),
+    ("SHCSR", 0x24),
+    ("CFSR", 0x28),
+    ("HFSR", 0x2C),
+    ("DFSR", 0x30),
+    ("MMFAR", 0x34),
+    ("BFAR", 0x38),
+    ("AFSR", 0x3C),
+)
+
+_CORTEX_M_REG_ALIASES: dict[str, str] = {
+    **{f"r{i}": f"R{i}" for i in range(13)},
+    "r13": "SP",
+    "sp": "SP",
+    "r13sp": "SP",
+    "r14": "LR",
+    "lr": "LR",
+    "r14lr": "LR",
+    "r15": "PC",
+    "pc": "PC",
+    "r15pc": "PC",
+    "xpsr": "xPSR",
+    "psr": "xPSR",
+    "cpsr": "xPSR",
+    "msp": "MSP",
+    "r13msp": "MSP",
+    "mspns": "MSP",
+    "psp": "PSP",
+    "r13psp": "PSP",
+    "pspns": "PSP",
+    "control": "CONTROL",
+    "primask": "PRIMASK",
+    "faultmask": "FAULTMASK",
+    "basepri": "BASEPRI",
+}
+
+
+def _select_exception_stack(core_regs: dict[str, int], scb_regs: dict[str, int]) -> tuple[str, int | None, bool]:
+    """Determine which Cortex-M stack holds the pre-exception frame and FPU frame flag."""
+    lr = int(core_regs.get("LR", 0)) & 0xFFFFFFFF
+    ipsr = (int(scb_regs.get("ICSR", 0)) or int(core_regs.get("xPSR", 0))) & 0x1FF
+    is_exc_return = (lr & 0xFFFF_FF00) == 0xFFFF_FF00
+    if ipsr != 0 or is_exc_return:
+        src = "PSP" if (lr & 0x4) else "MSP"
+        fpu_ext = is_exc_return and ((lr & 0x10) == 0)
+        sp_val = core_regs.get(src)
+        if sp_val is None:
+            sp_val = core_regs.get("SP")
+        return src, (int(sp_val) & 0xFFFFFFFF if sp_val is not None else None), fpu_ext
+    ctrl = int(core_regs.get("CONTROL", 0))
+    src = "PSP" if (ctrl & 0x2) else "MSP"
+    sp_val = core_regs.get(src)
+    if sp_val is None:
+        sp_val = core_regs.get("SP")
+    return src, (int(sp_val) & 0xFFFFFFFF if sp_val is not None else None), False
+
+
+def _assemble_fault_context(
+    *,
+    target_mode: str,
+    was_halted: bool,
+    now_halted: bool,
+    auto_resumed: bool,
+    core_regs: dict[str, int],
+    read_mem_fn,
+) -> dict:
+    """Read Cortex-M SCB fault registers and stacked exception frame via ``read_mem_fn``."""
+    read_errors: list[str] = []
+    scb_regs: dict[str, int] = {}
+    try:
+        scb_raw = read_mem_fn(_SCB_BASE, 64)
+        if len(scb_raw) >= 64:
+            words = struct.unpack("<16I", scb_raw[:64])
+            for name, off in _SCB_REG_OFFSETS:
+                scb_regs[name] = int(words[off // 4])
+    except Exception as exc:  # noqa: BLE001
+        read_errors.append(f"SCB 读取失败: {exc}")
+
+    if not scb_regs:
+        for name, off in _SCB_REG_OFFSETS:
+            try:
+                raw_w = read_mem_fn(_SCB_BASE + off, 4)
+                if len(raw_w) >= 4:
+                    scb_regs[name] = int(struct.unpack("<I", raw_w[:4])[0])
+            except Exception:  # noqa: BLE001
+                pass
+
+    stack_src, stack_addr, fpu_ext = _select_exception_stack(core_regs, scb_regs)
+    stacked_words: list[int] = []
+    stack_tail_words: list[int] = []
+    stack_align_padded = False
+
+    if stack_addr is not None and stack_addr >= 0x1000:
+        # Read 8-word hardware exception frame plus up to 128 bytes of stack tail for backtrace hints
+        frame_bytes = b""
+        for want_sz in (160, 32):
+            try:
+                got = read_mem_fn(stack_addr, want_sz)
+                if len(got) >= 32:
+                    frame_bytes = got
+                    break
+            except Exception as exc:  # noqa: BLE001
+                if want_sz == 32:
+                    read_errors.append(f"异常栈读取失败 (0x{stack_addr:08X}): {exc}")
+        if len(frame_bytes) >= 32:
+            stacked_words = list(struct.unpack("<8I", frame_bytes[:32]))
+            stack_align_padded = bool((stacked_words[7] >> 9) & 1)
+            extra = frame_bytes[32:]
+            n_tail = len(extra) // 4
+            if n_tail > 0:
+                stack_tail_words = list(struct.unpack(f"<{n_tail}I", extra[: n_tail * 4]))
+
+    return {
+        "target_mode": target_mode,
+        "was_halted": bool(was_halted),
+        "now_halted": bool(now_halted),
+        "auto_resumed": bool(auto_resumed),
+        "core_regs": {k: int(v) & 0xFFFFFFFF for k, v in core_regs.items()},
+        "scb_regs": {k: int(v) & 0xFFFFFFFF for k, v in scb_regs.items()},
+        "stack_source": stack_src,
+        "stack_addr": stack_addr,
+        "fpu_extended_frame": bool(fpu_ext),
+        "stack_align_padded": bool(stack_align_padded),
+        "stacked_words": stacked_words,
+        "stack_tail_words": stack_tail_words,
+        "read_errors": read_errors,
+    }
 
 
 class MockBackend:
@@ -785,6 +920,8 @@ class MockBackend:
         self._connected = False
         self._halted = False
         self._halt_t: float | None = None
+        self._fault_kind: str = "healthy"
+        self._mock_core_regs: dict[str, int] = {}
         self._seed_symbols()
 
     def _seed_symbols(self) -> None:
@@ -916,6 +1053,7 @@ class MockBackend:
         self._halted = False
         self._halt_t = None
         self._t0 = time.monotonic()
+        self.trigger_mock_fault("healthy")
         return True
 
     def disconnect(self) -> None:
@@ -927,6 +1065,160 @@ class MockBackend:
         self._t0 = time.monotonic()
         self._halted = False
         self._halt_t = None
+
+    def reset_core(self, halt: bool = False) -> tuple[bool, str]:
+        if not self._connected:
+            raise RuntimeError("Mock 未连接")
+        self.reset_clock()
+        self.trigger_mock_fault("healthy")
+        if halt:
+            self._halt_t = 0.0
+            self._halted = True
+            pc = int(self._mock_core_regs.get("PC", 0x0800_0180))
+            return True, f"PC=0x{pc:08X}"
+        return True, ""
+
+    def trigger_mock_fault(
+        self,
+        kind: str = "bfsr_preciserr",
+        *,
+        stacked_pc: int | None = None,
+        stacked_lr: int | None = None,
+        fault_addr: int | None = None,
+    ) -> None:
+        """Populate Cortex-M SCB/core registers & SRAM stack frame for offline Fault diagnosis."""
+        k = (kind or "healthy").strip().lower()
+        self._fault_kind = k
+        psp_addr = 0x2000_3F00
+        msp_addr = 0x2000_7F20
+        base_core = {
+            "R0": 0x0000_0000,
+            "R1": 0x2000_0040,
+            "R2": 0x0000_0064,
+            "R3": 0x0000_0001,
+            "R12": 0x1234_5678,
+            "SP": msp_addr,
+            "MSP": msp_addr,
+            "PSP": psp_addr,
+            "LR": 0x0800_0511,
+            "PC": 0x0800_0624,
+            "xPSR": 0x6100_0000,
+            "CONTROL": 0x0000_0002,
+            "PRIMASK": 0x0000_0000,
+        }
+        cfsr = 0
+        hfsr = 0
+        shcsr = 0x0007_0000
+        mmfar = 0
+        bfar = 0
+        stack_target = psp_addr
+        exc_lr = 0xFFFFFFFD  # Thread PSP, basic frame
+        ipsr = 3  # HardFault
+        def_pc = 0x0800_1244 if stacked_pc is None else (int(stacked_pc) & 0xFFFFFFFF)
+        def_lr = 0x0800_0E89 if stacked_lr is None else ((int(stacked_lr) & 0xFFFFFFFF) | 1)
+
+        if k == "healthy":
+            ipsr = 0
+            exc_lr = 0x0800_0511
+            base_core["PC"] = 0x0800_0624
+            base_core["LR"] = exc_lr
+            base_core["xPSR"] = 0x6100_0000
+            scb_vals = {
+                0x00: 0x410F_C241,  # Cortex-M4 r0p1
+                0x04: 0x0000_0000,
+                0x08: 0x0800_0000,
+                0x24: shcsr,
+                0x28: 0,
+                0x2C: 0,
+                0x30: 0,
+                0x34: 0,
+                0x38: 0,
+                0x3C: 0,
+            }
+            for off, val in scb_vals.items():
+                self._mem[_SCB_BASE + off] = bytearray(struct.pack("<I", val))
+            self._mem[msp_addr] = bytearray(struct.pack("<8I", 0, 1, 2, 3, 4, 0x0800_0401, 0x0800_0624, 0x6100_0000))
+            self._mem[psp_addr] = bytearray(struct.pack("<8I", 0, 1, 2, 3, 4, 0x0800_0401, 0x0800_0624, 0x6100_0000))
+            self._mock_core_regs = base_core
+            return
+
+        if k == "bfsr_preciserr":
+            # Precise BusFault forced to HardFault (e.g. unclocked USART/RCC or bad pointer)
+            hfsr = 1 << 30
+            cfsr = (1 << 9) | (1 << 15)  # PRECISERR | BFARVALID
+            bfar = 0x4002_3800 if fault_addr is None else (int(fault_addr) & 0xFFFFFFFF)
+            base_core["R1"] = bfar
+        elif k == "ufsr_divzero":
+            hfsr = 1 << 30
+            cfsr = 1 << 25  # DIVBYZERO (UFSR bit 9)
+            stack_target = msp_addr
+            exc_lr = 0xFFFFFFF9  # Thread MSP
+            base_core["R1"] = 0
+        elif k == "mmfsr_daccviol":
+            hfsr = 1 << 30
+            cfsr = (1 << 1) | (1 << 7)  # DACCVIOL | MMARVALID
+            mmfar = 0x2002_0004 if fault_addr is None else (int(fault_addr) & 0xFFFFFFFF)
+            base_core["R0"] = mmfar
+        elif k == "ufsr_undefinstr":
+            hfsr = 1 << 30
+            cfsr = 1 << 16  # UNDEFINSTR
+        else:
+            hfsr = 1 << 30
+            cfsr = 1 << 10  # IMPRECISERR (BFSR bit 2)
+
+        base_core["SP"] = stack_target
+        base_core["LR"] = exc_lr
+        base_core["PC"] = 0x0800_0280  # HardFault_Handler loop
+        base_core["xPSR"] = 0x0100_0000 | ipsr
+        self._mock_core_regs = base_core
+        scb_vals = {
+            0x00: 0x410F_C241,
+            0x04: ipsr,
+            0x08: 0x0800_0000,
+            0x24: shcsr | (1 << 18) | (1 << 17) | (1 << 16),
+            0x28: cfsr,
+            0x2C: hfsr,
+            0x30: 0x0000_0001,
+            0x34: mmfar,
+            0x38: bfar,
+            0x3C: 0x0000_0000,
+        }
+        for off, val in scb_vals.items():
+            self._mem[_SCB_BASE + off] = bytearray(struct.pack("<I", val))
+        frame_xpsr = 0x6100_0200  # STKALIGN bit 9 set
+        frame = struct.pack(
+            "<8I",
+            base_core["R0"],
+            base_core["R1"],
+            base_core["R2"],
+            base_core["R3"],
+            base_core["R12"],
+            def_lr,
+            def_pc,
+            frame_xpsr,
+        )
+        tail = struct.pack("<4I", 0xDEAD_BEEF, def_lr, 0x0800_0405, 0x2000_0100)
+        self._mem[stack_target] = bytearray(frame + tail)
+        if not self._halted:
+            self._halt_t = max(0.0, time.monotonic() - self._t0)
+            self._halted = True
+
+    def read_fault_context(self, scenario: str = "") -> dict:
+        if not self._connected:
+            raise RuntimeError("Mock 未连接")
+        if scenario:
+            self.trigger_mock_fault(scenario)
+        elif not self._mock_core_regs:
+            self.trigger_mock_fault(self._fault_kind or "healthy")
+        was_halted = bool(self._halted)
+        return _assemble_fault_context(
+            target_mode="Mock",
+            was_halted=was_halted,
+            now_halted=was_halted,
+            auto_resumed=False,
+            core_regs=dict(self._mock_core_regs),
+            read_mem_fn=self.read,
+        )
 
     def halt_core(self) -> tuple[bool, str]:
         if not self._connected:
@@ -1209,6 +1501,80 @@ class JLinkBackend:
     def tick(self) -> None:
         pass
 
+    def _read_cortex_m_registers_unlocked(self) -> dict[str, int]:
+        """Read Cortex-M core/banked registers cleanly across J-Link DLL versions."""
+        if self._jlink is None:
+            return {}
+        out: dict[str, int] = {}
+        idx_map: dict[str, int] = {}
+        list_fn = getattr(self._jlink, "register_list", None)
+        name_fn = getattr(self._jlink, "register_name", None)
+        if callable(list_fn) and callable(name_fn):
+            try:
+                for raw_idx in list_fn():
+                    idx = int(raw_idx)
+                    rname = str(name_fn(idx) or "")
+                    norm = "".join(ch for ch in rname.lower() if ch.isalnum())
+                    canon = _CORTEX_M_REG_ALIASES.get(norm)
+                    if canon and canon not in idx_map:
+                        idx_map[canon] = idx
+            except Exception:  # noqa: BLE001
+                idx_map.clear()
+
+        if idx_map:
+            wanted = list(idx_map.items())
+            multi_fn = getattr(self._jlink, "register_read_multiple", None)
+            if callable(multi_fn):
+                try:
+                    vals = multi_fn([idx for _c, idx in wanted])
+                    if isinstance(vals, (list, tuple)) and len(vals) == len(wanted):
+                        for (canon, _idx), val in zip(wanted, vals):
+                            if isinstance(val, int):
+                                out[canon] = int(val) & 0xFFFFFFFF
+                except Exception:  # noqa: BLE001
+                    out.clear()
+
+        reg_fn = getattr(self._jlink, "register_read", None)
+        if callable(reg_fn):
+            if idx_map and len(out) < len(idx_map):
+                for canon, idx in idx_map.items():
+                    if canon in out:
+                        continue
+                    try:
+                        val = reg_fn(idx)
+                        if isinstance(val, int):
+                            out[canon] = int(val) & 0xFFFFFFFF
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif not idx_map:
+                fallback = [
+                    *((i, f"R{i}") for i in range(13)),
+                    (13, "SP"), (14, "LR"), (15, "PC"), (16, "xPSR"),
+                    (17, "MSP"), (18, "PSP"), (20, "CONTROL"),
+                ]
+                for idx, canon in fallback:
+                    try:
+                        val = reg_fn(idx)
+                        if isinstance(val, int):
+                            out[canon] = int(val) & 0xFFFFFFFF
+                    except Exception:  # noqa: BLE001
+                        pass
+        return out
+
+    def _read_pc_info_unlocked(self) -> str:
+        regs = self._read_cortex_m_registers_unlocked()
+        if "PC" in regs:
+            return f"PC=0x{regs['PC']:08X}"
+        reg_fn = getattr(self._jlink, "register_read", None)
+        if callable(reg_fn):
+            try:
+                val = reg_fn(15)
+                if isinstance(val, int):
+                    return f"PC=0x{val & 0xFFFFFFFF:08X}"
+            except Exception:  # noqa: BLE001
+                pass
+        return ""
+
     def halt_core(self) -> tuple[bool, str]:
         """Halt the MCU core directly via J-Link (equivalent to STM32CubeIDE Suspend)."""
         with self._io_lock:
@@ -1218,15 +1584,7 @@ class JLinkBackend:
             halt_fn = getattr(self._jlink, "halt", None)
             if callable(halt_fn):
                 halt_fn()
-            pc_info = ""
-            reg_fn = getattr(self._jlink, "register_read", None)
-            if callable(reg_fn):
-                try:
-                    pc = int(reg_fn(15))
-                    pc_info = f"PC=0x{pc & 0xFFFFFFFF:08X}"
-                except Exception:  # noqa: BLE001
-                    pc_info = ""
-            return True, pc_info
+            return True, self._read_pc_info_unlocked()
 
     def resume_core(self) -> bool:
         """Resume halted MCU core execution via J-Link Go/Restart."""
@@ -1240,6 +1598,21 @@ class JLinkBackend:
                     restart_fn()
             return True
 
+    def reset_core(self, halt: bool = False) -> tuple[bool, str]:
+        """Reset MCU via J-Link (``halt=False`` Reset & Run, ``halt=True`` Reset & Halt)."""
+        with self._io_lock:
+            if not self._connected or self._jlink is None:
+                raise RuntimeError("J-Link 未连接")
+            self.hss_stop()
+            self._jlink.reset(halt=bool(halt))
+            if halt:
+                return True, self._read_pc_info_unlocked()
+            halted_fn = getattr(self._jlink, "halted", None)
+            restart_fn = getattr(self._jlink, "restart", None)
+            if callable(halted_fn) and callable(restart_fn) and halted_fn():
+                restart_fn()
+            return True, ""
+
     def is_halted(self) -> bool:
         with self._io_lock:
             if not self._connected or self._jlink is None:
@@ -1251,6 +1624,40 @@ class JLinkBackend:
                 except Exception:  # noqa: BLE001
                     return False
             return False
+
+    def read_fault_context(self, scenario: str = "") -> dict:
+        """Read Cortex-M CPU/SCB Fault registers & stacked frame safely via SWD."""
+        _ = scenario
+        with self._io_lock:
+            if not self._connected or self._jlink is None:
+                raise RuntimeError("J-Link 未连接")
+            was_halted = self.is_halted()
+            if not was_halted:
+                self.hss_stop()
+                halt_fn = getattr(self._jlink, "halt", None)
+                if callable(halt_fn):
+                    halt_fn()
+            core_regs = self._read_cortex_m_registers_unlocked()
+            ctx = _assemble_fault_context(
+                target_mode="J-Link",
+                was_halted=was_halted,
+                now_halted=True,
+                auto_resumed=False,
+                core_regs=core_regs,
+                read_mem_fn=lambda a, sz: self._read_unlocked(a, sz),
+            )
+            scb = ctx["scb_regs"]
+            ipsr = (scb.get("ICSR", 0) or core_regs.get("xPSR", 0)) & 0x1FF
+            has_fault = bool(
+                scb.get("CFSR", 0)
+                or (scb.get("HFSR", 0) & 0xC000_0002)
+                or ipsr in (3, 4, 5, 6)
+            )
+            if not was_halted and not has_fault:
+                if self.resume_core():
+                    ctx["now_halted"] = False
+                    ctx["auto_resumed"] = True
+            return ctx
 
     def _raw_dll(self):
         if self._jlink is None:

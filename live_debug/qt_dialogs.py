@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 import threading
+import time
 
 import numpy as np
 
@@ -34,6 +35,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -42,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from .backend import _SIZES, Var, format_values, format_var_values
+from .fault import MOCK_FAULT_SCENARIOS, FaultReport
 from .core import (
     DARK_THEME,
     FIT_METHODS,
@@ -66,6 +70,7 @@ from .qt_theme import (
     BackdropRefreshWatcher,
     DialogOpenAnimator,
     ask_open_file,
+    ask_save_file,
     clear_frosted_cache,
     hex_to_rgba,
     invalidate_backdrop_caches,
@@ -789,9 +794,23 @@ class HistoryDialog(QDialog):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh_table)
-        self._timer.start(400)
         self.refresh_vars()
         self.refresh_table()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.refresh_vars()
+        self.refresh_table()
+        if not self._timer.isActive():
+            self._timer.start(400)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        super().closeEvent(event)
 
     def refresh_vars(self) -> None:
         names = [w.var.name for w in self._get_watch() if not w.var.is_struct]
@@ -1234,7 +1253,7 @@ class SettingsDialog(QDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self.sync_theme()
-        QTimer.singleShot(25, self.update)
+        QTimer.singleShot(25, self, self.update)
 
     def reload_from_cfg(self) -> None:
         """Reset all staged dialog inputs back to the currently applied configuration."""
@@ -1276,6 +1295,7 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._bg_live_timer.stop()
         self.reload_from_cfg()
         super().closeEvent(event)
 
@@ -1312,7 +1332,7 @@ class SettingsDialog(QDialog):
         repolish_widget_tree(self)
         self.update()
         if self.isVisible():
-            QTimer.singleShot(35, self.update)
+            QTimer.singleShot(35, self, self.update)
 
     def select_theme(self, theme_id: str, live: bool = False) -> None:
         """Select a preset theme card; apply immediately only when live=True."""
@@ -2008,7 +2028,7 @@ class CurveFitDialog(QDialog):
         if cb is not None:
             cb.setText(text)
         btn.setText("✓ 已复制")
-        QTimer.singleShot(1200, lambda b=btn: b.setText("复制"))
+        QTimer.singleShot(1200, btn, lambda b=btn: b.setText("复制"))
 
 
 def _fmt_spec_period(freq_hz: float) -> str:
@@ -2536,7 +2556,7 @@ class IntervalSpectrumDialog(QDialog):
         if cb is not None:
             cb.setText("\n".join(lines))
         self.copy_btn.setText("✓ 已复制")
-        QTimer.singleShot(1200, lambda b=self.copy_btn: b.setText("复制峰值结果"))
+        QTimer.singleShot(1200, self.copy_btn, lambda b=self.copy_btn: b.setText("复制峰值结果"))
 
 
 class UpdateDialog(QDialog):
@@ -2744,3 +2764,403 @@ class UpdateDialog(QDialog):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._poll_timer.stop()
         super().closeEvent(event)
+
+
+class FaultDiagnosisDialog(QDialog):
+    """M3 frosted one-click Cortex-M HardFault diagnosis & register report dialog."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        cfg: dict,
+        report: FaultReport,
+        *,
+        is_mock: bool = False,
+        on_rediagnose: Callable[[str], FaultReport] | None = None,
+        on_jump_memory: Callable[[int, str], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Cortex-M 故障诊断")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("updateCard")
+        self.setModal(False)
+        self.resize(840, 640)
+        self.setMinimumSize(700, 520)
+
+        self.cfg = cfg
+        self._report = report
+        self._is_mock = is_mock
+        self._on_rediagnose = on_rediagnose
+        self._on_jump_memory = on_jump_memory
+        self._drag_offset = None
+        self._dlg_anim = DialogOpenAnimator(self, lambda: self.cfg)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+
+        # Header
+        hdr = QWidget()
+        hdr.setObjectName("faultHdr")
+        hdr.setStyleSheet("QWidget#faultHdr { background: transparent; }")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        title_lbl = QLabel("HardFault 一键诊断")
+        title_lbl.setObjectName("section")
+        hl.addWidget(title_lbl)
+
+        self.status_badge = QLabel("")
+        self.status_badge.setStyleSheet("border-radius: 9px; padding: 2px 10px; font-weight: 700; font-size: 8.5pt;")
+        hl.addWidget(self.status_badge)
+        hl.addStretch(1)
+
+        if self._is_mock:
+            hl.addWidget(QLabel("模拟场景"))
+            self.mock_cb = QComboBox()
+            self.mock_cb.setMinimumWidth(315)
+            for key, label in MOCK_FAULT_SCENARIOS:
+                self.mock_cb.addItem(label, key)
+            hl.addWidget(self.mock_cb)
+        else:
+            self.mock_cb = None
+
+        self.rediag_btn = QPushButton("重新诊断")
+        self.rediag_btn.setObjectName("primary")
+        self.rediag_btn.setAutoDefault(False)
+        self.rediag_btn.setEnabled(self._on_rediagnose is not None)
+        self.rediag_btn.clicked.connect(self._run_rediagnose)
+        hl.addWidget(self.rediag_btn)
+
+        cls_btn = QPushButton("✕")
+        cls_btn.setObjectName("ghost")
+        cls_btn.setFixedSize(26, 26)
+        cls_btn.setStyleSheet("padding: 0px; border-radius: 13px;")
+        cls_btn.setAutoDefault(False)
+        cls_btn.clicked.connect(self.close)
+        hl.addWidget(cls_btn)
+        lay.addWidget(hdr)
+
+        # Summary Card
+        self.summary_card = QFrame()
+        self.summary_card.setObjectName("faultSummaryCard")
+        sl = QVBoxLayout(self.summary_card)
+        sl.setContentsMargins(14, 10, 14, 10)
+        sl.setSpacing(4)
+        self.summary_title = QLabel()
+        self.summary_title.setWordWrap(True)
+        self.summary_title.setStyleSheet("font-weight: 700; font-size: 10.5pt; background: transparent;")
+        self.summary_meta = QLabel()
+        self.summary_meta.setObjectName("muted")
+        self.summary_meta.setWordWrap(True)
+        sl.addWidget(self.summary_title)
+        sl.addWidget(self.summary_meta)
+        lay.addWidget(self.summary_card)
+
+        # Body Tabs
+        self.tabs = QTabWidget()
+
+        # Tab 1: Cause & Source Locations
+        t1 = QWidget()
+        t1.setStyleSheet("background: transparent;")
+        t1_lay = QVBoxLayout(t1)
+        t1_lay.setContentsMargins(10, 10, 10, 10)
+        t1_lay.setSpacing(8)
+        self.diag_text = QPlainTextEdit()
+        self.diag_text.setReadOnly(True)
+        t1_lay.addWidget(self.diag_text, 1)
+
+        self.loc_card = QFrame()
+        self.loc_card.setObjectName("faultLocCard")
+        loc_form = QFormLayout(self.loc_card)
+        loc_form.setContentsMargins(12, 10, 12, 10)
+        loc_form.setSpacing(6)
+        self.lbl_stacked_pc = QLabel()
+        self.lbl_stacked_lr = QLabel()
+        self.lbl_core_pc = QLabel()
+        self.lbl_fault_addr = QLabel()
+        self.lbl_backtrace = QLabel()
+        for w in (
+            self.lbl_stacked_pc,
+            self.lbl_stacked_lr,
+            self.lbl_core_pc,
+            self.lbl_fault_addr,
+            self.lbl_backtrace,
+        ):
+            w.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            w.setWordWrap(True)
+        loc_form.addRow("崩溃时刻 Stacked PC", self.lbl_stacked_pc)
+        loc_form.addRow("上级返回 Stacked LR", self.lbl_stacked_lr)
+        loc_form.addRow("当前内核 PC", self.lbl_core_pc)
+        loc_form.addRow("异常访问地址", self.lbl_fault_addr)
+        loc_form.addRow("栈回溯候选", self.lbl_backtrace)
+        t1_lay.addWidget(self.loc_card)
+        self.tabs.addTab(t1, "诊断结论与源码定位")
+
+        # Tab 2: SCB, Core, Stack Registers
+        t2 = QWidget()
+        t2.setStyleSheet("background: transparent;")
+        t2_lay = QHBoxLayout(t2)
+        t2_lay.setContentsMargins(10, 10, 10, 10)
+        t2_lay.setSpacing(10)
+        self.scb_tbl = self._make_reg_table("SCB / 状态寄存器", "数值 / 拆解")
+        self.core_tbl = self._make_reg_table("内核与压栈现场", "数值")
+        t2_lay.addWidget(self.scb_tbl, 1)
+        t2_lay.addWidget(self.core_tbl, 1)
+        self.tabs.addTab(t2, "寄存器与异常栈帧")
+
+        # Tab 3: Raw Copyable Text Report
+        t3 = QWidget()
+        t3.setStyleSheet("background: transparent;")
+        t3_lay = QVBoxLayout(t3)
+        t3_lay.setContentsMargins(10, 10, 10, 10)
+        self.raw_edit = QPlainTextEdit()
+        self.raw_edit.setReadOnly(True)
+        t3_lay.addWidget(self.raw_edit, 1)
+        self.tabs.addTab(t3, "完整报告原文")
+        lay.addWidget(self.tabs, 1)
+
+        # Footer buttons
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.jump_mem_btn = QPushButton("在内存监视中查看异常地址")
+        self.jump_mem_btn.setObjectName("ghost")
+        self.jump_mem_btn.setAutoDefault(False)
+        self.jump_mem_btn.clicked.connect(self._jump_fault_mem)
+        btns.addWidget(self.jump_mem_btn)
+        btns.addStretch(1)
+
+        self.export_btn = QPushButton("导出报告…")
+        self.export_btn.setObjectName("ghost")
+        self.export_btn.setAutoDefault(False)
+        self.export_btn.clicked.connect(self._export_report)
+
+        self.copy_btn = QPushButton("复制报告")
+        self.copy_btn.setObjectName("ghost")
+        self.copy_btn.setAutoDefault(False)
+        self.copy_btn.clicked.connect(self._copy_report)
+
+        close_b = QPushButton("关闭")
+        close_b.setObjectName("primary")
+        close_b.setAutoDefault(False)
+        close_b.clicked.connect(self.close)
+
+        btns.addWidget(self.export_btn)
+        btns.addWidget(self.copy_btn)
+        btns.addWidget(close_b)
+        lay.addLayout(btns)
+
+        self._backdrop_watcher = BackdropRefreshWatcher(self)
+        self.set_report(report)
+        self.sync_theme()
+
+    @staticmethod
+    def _make_reg_table(col0: str, col1: str) -> QTableWidget:
+        tbl = QTableWidget(0, 2)
+        tbl.setHorizontalHeaderLabels([col0, col1])
+        tbl.verticalHeader().setVisible(False)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        tbl.horizontalHeader().setStretchLastSection(True)
+        tbl.setColumnWidth(0, 155)
+        return tbl
+
+    def _populate_tables(self, report: FaultReport) -> None:
+        scb = report.scb_regs
+        scb_rows: list[tuple[str, str]] = []
+        cfsr = scb.get("CFSR", 0)
+        scb_rows.append(("CFSR", f"0x{cfsr:08X}"))
+        scb_rows.append((
+            "CFSR 字段拆解",
+            f"UFSR=0x{(cfsr >> 16) & 0xFFFF:04X} · BFSR=0x{(cfsr >> 8) & 0xFF:02X} · MMFSR=0x{cfsr & 0xFF:02X}",
+        ))
+        for k in ("HFSR", "SHCSR", "ICSR", "DFSR", "MMFAR", "BFAR", "VTOR", "CPUID", "AFSR"):
+            if k in scb:
+                scb_rows.append((k, f"0x{scb[k]:08X}"))
+        self.scb_tbl.setRowCount(len(scb_rows))
+        for r, (k, v) in enumerate(scb_rows):
+            self.scb_tbl.setItem(r, 0, QTableWidgetItem(k))
+            self.scb_tbl.setItem(r, 1, QTableWidgetItem(v))
+
+        core_rows: list[tuple[str, str]] = []
+        for k in ("PC", "LR", "SP", "MSP", "PSP", "xPSR", "CONTROL", "PRIMASK", "FAULTMASK", "BASEPRI",
+                  "R0", "R1", "R2", "R3", "R12"):
+            if k in report.core_regs:
+                core_rows.append((f"Core.{k}", f"0x{report.core_regs[k]:08X}"))
+        if report.stacked_frame:
+            flags = []
+            if report.fpu_extended_frame:
+                flags.append("FPU")
+            if report.stack_align_padded:
+                flags.append("STKALIGN")
+            tag = f"{report.stack_source}" + (f" ({'+'.join(flags)})" if flags else "")
+            sp_txt = f"0x{report.stack_addr:08X}" if report.stack_addr is not None else "?"
+            core_rows.append((f"--- {tag} 异常压栈 ---", sp_txt))
+            for k in ("R0", "R1", "R2", "R3", "R12", "LR", "PC", "xPSR"):
+                if k in report.stacked_frame:
+                    core_rows.append((f"Stack.{k}", f"0x{report.stacked_frame[k]:08X}"))
+        self.core_tbl.setRowCount(len(core_rows))
+        for r, (k, v) in enumerate(core_rows):
+            self.core_tbl.setItem(r, 0, QTableWidgetItem(k))
+            self.core_tbl.setItem(r, 1, QTableWidgetItem(v))
+
+    def set_report(self, report: FaultReport) -> None:
+        self._report = report
+        if report.in_fault:
+            self.status_badge.setText("异常捕获")
+        else:
+            self.status_badge.setText("状态正常")
+        self.summary_title.setText(report.summary)
+        sp_s = f"{report.stack_source}=0x{report.stack_addr:08X}" if report.stack_addr is not None else "N/A"
+        halt_s = "已暂停" if report.halted else ("已恢复运行" if report.auto_resumed else "运行中")
+        self.summary_meta.setText(
+            f"{report.device} · {report.target_mode} · {report.vect_name} · 栈 {sp_s} · 内核{halt_s} · {report.timestamp_str}"
+        )
+
+        # Findings + hints view
+        sec_lines: list[str] = []
+        if report.findings:
+            for f in report.findings:
+                sec_lines.append(f"[{f.register}.{f.bit_name}] {f.title}")
+                sec_lines.append(f"  {f.detail}")
+                sec_lines.append("")
+        else:
+            sec_lines.append("当前未检测到活跃 HardFault / BusFault / MemManage / UsageFault 标志位。")
+            sec_lines.append("")
+        if report.hints:
+            sec_lines.append("排查建议：")
+            for idx, h in enumerate(report.hints, 1):
+                sec_lines.append(f"  {idx}. {h}")
+        if report.read_errors:
+            sec_lines.append("")
+            sec_lines.append("读取告警：")
+            for e in report.read_errors:
+                sec_lines.append(f"  ! {e}")
+        self.diag_text.setPlainText("\n".join(sec_lines).strip())
+
+        self.lbl_stacked_pc.setText(report.stacked_pc_loc.format() if report.stacked_pc_loc else "-")
+        self.lbl_stacked_lr.setText(report.stacked_lr_loc.format() if report.stacked_lr_loc else "-")
+        self.lbl_core_pc.setText(report.pc_loc.format() if report.pc_loc else "-")
+        if report.fault_addr_label and report.fault_addr is not None:
+            v_tag = "有效" if report.fault_addr_valid else "无效 (异步写缓冲)"
+            hint = f" · {report.fault_addr_hint}" if report.fault_addr_hint else ""
+            self.lbl_fault_addr.setText(f"{report.fault_addr_label} = 0x{report.fault_addr:08X} ({v_tag}){hint}")
+        else:
+            self.lbl_fault_addr.setText("-")
+        self.lbl_backtrace.setText(
+            "\n".join(loc.format() for loc in report.backtrace_locs) if report.backtrace_locs else "-"
+        )
+
+        self._populate_tables(report)
+        self.raw_edit.setPlainText(report.raw_dump)
+
+        target_jump = self._jump_target_addr()
+        self.jump_mem_btn.setEnabled(self._on_jump_memory is not None and target_jump is not None)
+        self.sync_theme()
+
+    def _jump_target_addr(self) -> tuple[int, str] | None:
+        r = self._report
+        if r.fault_addr_valid and r.fault_addr is not None and r.fault_addr > 0:
+            return r.fault_addr, f"{r.fault_addr_label}"
+        if r.stack_addr is not None and r.stack_addr > 0:
+            return r.stack_addr, f"{r.stack_source}"
+        return None
+
+    def _jump_fault_mem(self) -> None:
+        tgt = self._jump_target_addr()
+        if tgt is not None and self._on_jump_memory is not None:
+            self._on_jump_memory(tgt[0], tgt[1])
+
+    def _run_rediagnose(self) -> None:
+        if self._on_rediagnose is None:
+            return
+        scen = str(self.mock_cb.currentData() or "") if self.mock_cb is not None else ""
+        try:
+            rep = self._on_rediagnose(scen)
+            self.set_report(rep)
+        except Exception as exc:  # noqa: BLE001
+            show_message_box(self, "warning", "诊断失败", str(exc))
+
+    def _copy_report(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._report.raw_dump)
+        self.copy_btn.setText("✓ 已复制")
+        QTimer.singleShot(1200, self.copy_btn, lambda b=self.copy_btn: b.setText("复制报告"))
+
+    def _export_report(self) -> None:
+        out = ask_save_file(
+            self,
+            "导出故障诊断报告",
+            f"hardfault_report_{time.strftime('%Y%m%d_%H%M%S')}.txt",
+            "Text Report (*.txt);;Markdown (*.md);;All (*)",
+        )
+        if not out:
+            return
+        Path(out).write_text(self._report.raw_dump, encoding="utf-8")
+
+    def sync_theme(self) -> None:
+        clear_frosted_cache(self)
+        cfg = self.cfg
+        is_dark = cfg.get("theme", "dark") == "dark"
+        card_bg = cfg.get("card_bg", "#1C212E" if is_dark else "#D6DCE9")
+        in_bg = cfg.get("plot_bg", "#101420" if is_dark else "#CBD2DF")
+        fg = cfg.get("fg", "#E2E6F2" if is_dark else "#181C26")
+        border = hex_to_rgba(cfg.get("border", "#3E4761" if is_dark else "#9EA8BE"), 130)
+        tone = cfg.get("danger" if self._report.in_fault else "ok", "#F28B82" if self._report.in_fault else "#81C995")
+        badge_bg = hex_to_rgba(tone, 42)
+        self.status_badge.setStyleSheet(
+            f"background-color: {badge_bg}; color: {tone}; border: 1px solid {hex_to_rgba(tone, 150)}; "
+            "border-radius: 9px; padding: 2px 10px; font-weight: 700; font-size: 8.5pt;"
+        )
+        card_css = (
+            f"QFrame#faultSummaryCard, QFrame#faultLocCard "
+            f"{{ background-color: {hex_to_rgba(card_bg, 210)}; border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        self.summary_card.setStyleSheet(card_css)
+        self.loc_card.setStyleSheet(card_css)
+        mono_css = (
+            f"QPlainTextEdit {{ background-color: {in_bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 8px; padding: 8px; font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt; }}"
+        )
+        self.diag_text.setStyleSheet(mono_css)
+        self.raw_edit.setStyleSheet(mono_css)
+        mono_lbl_css = f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 9pt; background: transparent;"
+        for w in (
+            self.lbl_stacked_pc,
+            self.lbl_stacked_lr,
+            self.lbl_core_pc,
+            self.lbl_fault_addr,
+            self.lbl_backtrace,
+        ):
+            w.setStyleSheet(mono_lbl_css)
+        self.scb_tbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt;")
+        self.core_tbl.setStyleSheet(f"font-family: {MONO_FONT_FALLBACK_CSS}; font-size: 8.5pt;")
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        paint_frosted_glass(
+            self,
+            p,
+            backdrop=self.parentWidget(),
+            cfg=self.cfg,
+            radius=18.0,
+            round_right=True,
+            use_cache=True,
+        )
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and event.position().y() <= 48:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)

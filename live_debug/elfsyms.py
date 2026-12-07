@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Sequence
 
 
 @dataclass
@@ -459,3 +461,197 @@ def load_dwarf_types(elf_path: str | Path) -> dict[str, TypeNode]:
     except Exception:  # noqa: BLE001
         return {}
     return result
+
+
+# --------------------------------------------------------------------------
+# Code address symbolication (STT_FUNC + DWARF .debug_line) for HardFault
+# --------------------------------------------------------------------------
+
+@dataclass
+class CodeLocation:
+    """Resolved code location (function + offset + source file:line) for an address."""
+
+    addr: int
+    func: str = ""
+    offset: int = 0
+    file: str = ""
+    line: int = 0
+
+    def format(self) -> str:
+        """Return compact human-readable location string."""
+        addr_hex = f"0x{int(self.addr) & 0xFFFFFFFF:08X}"
+        loc_parts: list[str] = []
+        if self.func:
+            if self.offset > 0:
+                loc_parts.append(f"{self.func}() + 0x{self.offset:X}")
+            else:
+                loc_parts.append(f"{self.func}()")
+        if self.file:
+            fname = Path(self.file).name if ("/" in self.file or "\\" in self.file) else self.file
+            if self.line > 0:
+                loc_parts.append(f"{fname}:{self.line}")
+            else:
+                loc_parts.append(fname)
+        if loc_parts:
+            return f"{addr_hex} -> {'  ('.join(loc_parts[:2]) + (')' if len(loc_parts) >= 2 else '')}"
+        return addr_hex
+
+
+def _decode_dwarf_text(val) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", "replace")
+    return str(val or "")
+
+
+def _line_entry_path(header, file_idx: int) -> str:
+    ver = int(getattr(header, "version", 4) or 4)
+    files = header.get("file_entry") or ()
+    dirs = header.get("include_directory") or ()
+    idx = file_idx if ver >= 5 else (file_idx - 1)
+    if not (0 <= idx < len(files)):
+        return ""
+    fe = files[idx]
+    name = _decode_dwarf_text(fe.get("name", ""))
+    if not name:
+        return ""
+    dir_idx = int(fe.get("dir_index", 0) or 0)
+    d_idx = dir_idx if ver >= 5 else (dir_idx - 1)
+    d_name = _decode_dwarf_text(dirs[d_idx]) if (0 <= d_idx < len(dirs)) else ""
+    if not d_name:
+        return name
+    if name.startswith(("/", "\\")):
+        return name
+    sep = "\\" if ("\\" in d_name and "/" not in d_name) else "/"
+    return d_name.rstrip("/\\") + sep + name
+
+
+class CodeResolver:
+    """Fast lookup mapping Thumb/ARM PC or LR addresses to function symbols and source lines."""
+
+    def __init__(
+        self,
+        funcs: list[tuple[int, int, str]] | None = None,
+        lines: list[tuple[int, str, int]] | None = None,
+    ) -> None:
+        raw_funcs = sorted(funcs or [], key=lambda x: x[0])
+        # Coalesce duplicate addresses preferring entries with non-zero size
+        dedup_funcs: list[tuple[int, int, str]] = []
+        for addr, sz, name in raw_funcs:
+            if dedup_funcs and dedup_funcs[-1][0] == addr:
+                prev_a, prev_sz, prev_n = dedup_funcs[-1]
+                if sz > prev_sz or (sz == prev_sz and len(name) < len(prev_n)):
+                    dedup_funcs[-1] = (addr, sz, name)
+            else:
+                dedup_funcs.append((addr, sz, name))
+        self._funcs = dedup_funcs
+        self._func_starts = [f[0] for f in self._funcs]
+
+        self._lines = sorted(lines or [], key=lambda x: x[0])
+        self._line_addrs = [ln[0] for ln in self._lines]
+
+    @property
+    def has_symbols(self) -> bool:
+        return bool(self._funcs or self._lines)
+
+    def looks_like_code(self, addr: int) -> bool:
+        """Return True when ``addr`` lands inside a known function range or DWARF line table."""
+        q = int(addr) & ~1
+        if q == 0:
+            return False
+        loc = self.resolve(addr)
+        return bool(loc.func or loc.file)
+
+    def resolve(self, addr: int) -> CodeLocation:
+        """Resolve a code address (clearing Thumb LSB bit 0) into CodeLocation."""
+        raw = int(addr) & 0xFFFFFFFF
+        q = raw & ~1
+        func_name = ""
+        func_off = 0
+        if self._func_starts and q > 0:
+            i = bisect_right(self._func_starts, q) - 1
+            if i >= 0:
+                f_addr, f_sz, f_nm = self._funcs[i]
+                next_addr = self._func_starts[i + 1] if (i + 1 < len(self._func_starts)) else None
+                end_bound = (f_addr + f_sz) if f_sz > 0 else min(
+                    f_addr + 0x1000,
+                    next_addr if next_addr is not None else (f_addr + 0x1000),
+                )
+                if f_addr <= q < end_bound:
+                    func_name = f_nm
+                    func_off = q - f_addr
+
+        src_file = ""
+        src_line = 0
+        if self._line_addrs and q > 0:
+            j = bisect_right(self._line_addrs, q) - 1
+            if j >= 0:
+                l_addr, fpath, lnum = self._lines[j]
+                if fpath and lnum > 0 and (q - l_addr) < 0x1000:
+                    src_file = fpath
+                    src_line = lnum
+
+        return CodeLocation(addr=raw, func=func_name, offset=func_off, file=src_file, line=src_line)
+
+
+def load_code_resolver(elf_path: str | Path) -> CodeResolver:
+    """Parse ELF STT_FUNC table and DWARF .debug_line program into a CodeResolver."""
+    from elftools.elf.elffile import ELFFile
+
+    p = Path(elf_path)
+    if not p.is_file():
+        return CodeResolver()
+
+    funcs: list[tuple[int, int, str]] = []
+    lines: list[tuple[int, str, int]] = []
+    try:
+        with open(p, "rb") as fh:
+            elf = ELFFile(fh)
+            exec_shndx: set[int] = set()
+            for idx, sec in enumerate(elf.iter_sections()):
+                if int(sec["sh_flags"]) & 0x4:  # SHF_EXECINSTR
+                    exec_shndx.add(idx)
+            for sec_name in (".symtab", ".dynsym"):
+                symtab = elf.get_section_by_name(sec_name)
+                if symtab is None:
+                    continue
+                for sym in symtab.iter_symbols():
+                    nm = sym.name
+                    if not nm or nm.startswith("$"):
+                        continue
+                    t = _sym_type(sym["st_info"]["type"])
+                    if t not in ("function", "notype"):
+                        continue
+                    shndx = sym["st_shndx"]
+                    if not isinstance(shndx, int) or shndx not in exec_shndx:
+                        continue
+                    val = int(sym["st_value"]) & ~1
+                    sz = int(sym["st_size"])
+                    if val == 0:
+                        continue
+                    funcs.append((val, sz, nm))
+
+            if elf.has_dwarf_info():
+                dwarf = elf.get_dwarf_info()
+                for cu in dwarf.iter_CUs():
+                    lp = dwarf.line_program_for_CU(cu)
+                    if lp is None:
+                        continue
+                    for ent in lp.get_entries():
+                        st = ent.state
+                        if st is None:
+                            continue
+                        if st.end_sequence:
+                            lines.append((int(st.address) & ~1, "", 0))
+                            continue
+                        fpath = _line_entry_path(lp.header, int(st.file))
+                        if fpath and st.line > 0:
+                            lines.append((int(st.address) & ~1, fpath, int(st.line)))
+    except Exception:  # noqa: BLE001
+        return CodeResolver()
+    return CodeResolver(funcs=funcs, lines=lines)
+
+
+def resolve_code_addresses(elf_path: str | Path, addrs: Sequence[int]) -> dict[int, CodeLocation]:
+    """Batch-resolve a sequence of code addresses against ``elf_path``."""
+    resolver = load_code_resolver(elf_path)
+    return {int(a) & 0xFFFFFFFF: resolver.resolve(a) for a in addrs}

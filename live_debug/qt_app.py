@@ -98,7 +98,9 @@ from .qt_theme import (
     style_menu,
 )
 from .elfsyms import infer_dtype, list_symbols, load_dwarf_types
+from .fault import FaultReport, analyze_fault_snapshot
 from .qt_dialogs import (
+    FaultDiagnosisDialog,
     HistoryDialog,
     SettingsDialog,
     SymbolPaletteDialog,
@@ -120,6 +122,8 @@ class LiveDebugMainWindow(QWidget):
     def __init__(self, elf_path: str = "", device: str = "STM32F407IG",
                  theme_override: str = "", project_path: str = "") -> None:
         super().__init__()
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._closing = False
         fams = set(QFontDatabase.families())
         self.cfg = build_initial_config(fams)
         if theme_override in ("dark", "light"):
@@ -219,6 +223,7 @@ class LiveDebugMainWindow(QWidget):
         self._hist_dlg: HistoryDialog | None = None
         self._settings_dlg: SettingsDialog | None = None
         self._update_dlg: UpdateDialog | None = None
+        self._fault_dlg: FaultDiagnosisDialog | None = None
 
         self._update_checker = check_for_updates
         self._update_applier = apply_update
@@ -250,12 +255,16 @@ class LiveDebugMainWindow(QWidget):
                 self._refresh_offline_symbols_for_target(start_dwarf=True)
         self._elf_watch_timer.start()
 
+        self._startup_upd_timer = QTimer(self)
+        self._startup_upd_timer.setSingleShot(True)
+        self._startup_upd_timer.setInterval(850)
+        self._startup_upd_timer.timeout.connect(self._auto_start_update_check)
         if (
             bool(self.cfg.get("auto_check_update", True))
             and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
             and not os.environ.get("LIVE_DEBUG_DISABLE_AUTO_UPDATE")
         ):
-            QTimer.singleShot(850, lambda: self.start_update_check(interactive=False))
+            self._startup_upd_timer.start()
 
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
@@ -333,6 +342,23 @@ class LiveDebugMainWindow(QWidget):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_polling)
         tl.addWidget(self.stop_btn)
+
+        self.reset_btn = QPushButton("复位 ▾")
+        self.reset_btn.setFocusPolicy(Qt.NoFocus)
+        self.reset_btn.setToolTip("单发 MCU 复位（支持 Reset & Run / Reset & Halt）")
+        self.reset_btn.setEnabled(False)
+        self.reset_menu = make_themed_menu(self, self.cfg)
+        self.reset_menu.addAction("Reset & Run（复位并运行）", lambda: self.reset_mcu(halt=False))
+        self.reset_menu.addAction("Reset & Halt（复位并停在入口）", lambda: self.reset_mcu(halt=True))
+        self.reset_btn.clicked.connect(self._on_reset_click)
+        tl.addWidget(self.reset_btn)
+
+        self.diag_btn = QPushButton("故障诊断")
+        self.diag_btn.setFocusPolicy(Qt.NoFocus)
+        self.diag_btn.setToolTip("HardFault 一键诊断（读取 CFSR/HFSR/MMFAR/BFAR 与异常栈帧并定位 ELF 源码）")
+        self.diag_btn.setEnabled(False)
+        self.diag_btn.clicked.connect(self._open_fault_diagnosis)
+        tl.addWidget(self.diag_btn)
 
         self.settings_btn = QPushButton("⚙")
         self.settings_btn.setObjectName("ghost")
@@ -747,6 +773,8 @@ class LiveDebugMainWindow(QWidget):
         menu.addSeparator()
         menu.addAction("🔧 外设寄存器 (SVD)", lambda: self._spawn_component("svd"))
         menu.addAction("🧱 内存监视 (Hex)", lambda: self._spawn_component("mem"))
+        diag_act = menu.addAction("🩺 HardFault 一键诊断…", self._open_fault_diagnosis)
+        diag_act.setEnabled(self._backend_connected())
         menu.addSeparator()
         menu.addAction("📂 导入 CSV 数据回放…", self._import_csv)
         menu.addSeparator()
@@ -856,6 +884,7 @@ class LiveDebugMainWindow(QWidget):
         self.stage.apply_theme()
         self.hud.apply_theme()
         style_menu(self.conn_menu, self.cfg)
+        style_menu(self.reset_menu, self.cfg)
         self._sync_pause_btn()
         for wv in self._all_views(WaveView):
             wv.apply_theme()
@@ -873,6 +902,8 @@ class LiveDebugMainWindow(QWidget):
         self.update()
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
             self._settings_dlg.sync_theme()
+        if self._fault_dlg is not None and self._fault_dlg.isVisible():
+            self._fault_dlg.sync_theme()
         self._update_status_bar()
         self._refresh_log_btn()
         self._sync_tm_theme()
@@ -1498,7 +1529,7 @@ class LiveDebugMainWindow(QWidget):
             self.stage._bulk_anim_active = False
             self.log_drawer.setFixedHeight(target_h)
             self.log_drawer.setVisible(self._log_visible)
-            QTimer.singleShot(0, self.hud.reposition)
+            QTimer.singleShot(0, self.hud, self.hud.reposition)
             return
 
         if self._log_anim is not None:
@@ -1623,6 +1654,8 @@ class LiveDebugMainWindow(QWidget):
                 self.conn_btn.style().polish(self.conn_btn)
                 self.start_btn.setEnabled(True)
                 self.pause_btn.setEnabled(True)
+                self.reset_btn.setEnabled(True)
+                self.diag_btn.setEnabled(True)
                 self._paused = False
                 self._sync_pause_btn()
                 self._update_status_bar()
@@ -1646,6 +1679,8 @@ class LiveDebugMainWindow(QWidget):
             self.conn_btn.style().polish(self.conn_btn)
             self.start_btn.setEnabled(True)
             self.pause_btn.setEnabled(True)
+            self.reset_btn.setEnabled(True)
+            self.diag_btn.setEnabled(True)
             self._sync_pause_btn()
             self._update_status_bar()
             self._log(f"J-Link 已连接 ({backend.probe_info}, {kind})", "ok")
@@ -2876,6 +2911,157 @@ class LiveDebugMainWindow(QWidget):
         self._sync_pause_btn()
         self._update_status_bar()
 
+    def _on_reset_click(self) -> None:
+        if not self._backend_connected():
+            return
+        pos = self.reset_btn.mapToGlobal(self.reset_btn.rect().bottomLeft())
+        self.reset_menu.exec(pos)
+
+    def reset_mcu(self, halt: bool = False) -> bool:
+        """Issue a single-shot MCU reset via active backend (``halt=False`` Run, ``halt=True`` Halt)."""
+        if self.backend is None or not self.backend.connected:
+            return False
+        self._exit_replay(hide_bar=True)
+        if halt:
+            self._pause_epoch += 1
+            was_paused = self._paused
+            self._paused = True
+            self._pause_t0 = time.monotonic()
+            for pv in self._all_views(PoseView):
+                pv.set_paused(True)
+            try:
+                _ok, detail = self.backend.reset_core(halt=True)
+            except Exception as exc:  # noqa: BLE001
+                self._paused = was_paused
+                self._pause_t0 = None if not was_paused else self._pause_t0
+                self._pause_epoch += 1
+                for pv in self._all_views(PoseView):
+                    pv.set_paused(was_paused)
+                self._log(f"MCU Reset & Halt 失败: {exc}", "error")
+                show_message_box(self, "warning", "复位失败", str(exc))
+                return False
+            self._flush_queued_batches()
+            self._pose_var_cache.clear()
+            self._child_last_vals.clear()
+            self._sync_pause_btn()
+            self._status_text = f"MCU 复位暂停 ({detail})" if detail else "MCU 复位暂停 (Halt)"
+            self._update_status_bar()
+            self._log(f"MCU 复位并停在入口{f' ({detail})' if detail else ''}", "warn")
+            return True
+
+        try:
+            _ok, detail = self.backend.reset_core(halt=False)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"MCU Reset & Run 失败: {exc}", "error")
+            show_message_box(self, "warning", "复位失败", str(exc))
+            return False
+        self._flush_queued_batches()
+        self._pose_var_cache.clear()
+        self._child_last_vals.clear()
+        if self._paused:
+            if self._running:
+                self._t0 = time.monotonic() - max(0.0, float(self._last_sample_t))
+            if self._pause_t0 is not None:
+                dt = max(0.0, time.monotonic() - self._pause_t0)
+                for pv in self._all_views(PoseView):
+                    pv.shift_trails(dt)
+                self._pause_t0 = None
+            self._pause_epoch += 1
+            self._paused = False
+            for pv in self._all_views(PoseView):
+                pv.set_paused(False)
+            self._smp_t0 = time.monotonic()
+            self._smp_n = 0
+        self._sync_pause_btn()
+        self._status_text = "采集中" if self._running else "已复位运行"
+        self._update_status_bar()
+        self._log(f"MCU 已复位并运行{f' ({detail})' if detail else ''}", "ok")
+        return True
+
+    def diagnose_fault(self, scenario: str = "") -> FaultReport:
+        """Read Cortex-M SCB/CPU registers and stacked frame, and correlate with ELF."""
+        if self.backend is None or not self.backend.connected:
+            raise RuntimeError("请先连接探针或 Mock 后台后再执行 Fault 诊断")
+        snap = self.backend.read_fault_context(scenario=scenario)
+        report = analyze_fault_snapshot(
+            snap,
+            elf_path=self.elf_path,
+            device=self.device_name,
+            symbols=self.symbols,
+        )
+        # Keep UI pause state synchronized if target stayed halted due to captured fault (or Mock scenario)
+        if report.halted != self._paused:
+            if report.halted:
+                self._pause_epoch += 1
+                self._paused = True
+                self._pause_t0 = time.monotonic()
+                for pv in self._all_views(PoseView):
+                    pv.set_paused(True)
+                self._status_text = "MCU 已暂停 (Fault)"
+            else:
+                if self._running:
+                    self._t0 = time.monotonic() - max(0.0, float(self._last_sample_t))
+                if self._pause_t0 is not None:
+                    dt = max(0.0, time.monotonic() - self._pause_t0)
+                    for pv in self._all_views(PoseView):
+                        pv.shift_trails(dt)
+                    self._pause_t0 = None
+                self._pause_epoch += 1
+                self._paused = False
+                for pv in self._all_views(PoseView):
+                    pv.set_paused(False)
+                self._status_text = "采集中" if self._running else "已连接 · 就绪"
+            self._sync_pause_btn()
+            self._update_status_bar()
+        level = "warn" if report.in_fault else "ok"
+        self._log(f"Fault 诊断: {report.summary}", level)
+        return report
+
+    def _open_fault_diagnosis(self) -> None:
+        if not self._backend_connected():
+            show_message_box(self, "information", "提示", "请先连接 J-Link 或 Mock 后台再执行故障诊断。")
+            return
+        try:
+            report = self.diagnose_fault()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"Fault 诊断失败: {exc}", "error")
+            show_message_box(self, "warning", "诊断失败", str(exc))
+            return
+        is_mock = isinstance(self.backend, MockBackend)
+        if self._fault_dlg is None:
+            self._fault_dlg = FaultDiagnosisDialog(
+                self,
+                self.cfg,
+                report,
+                is_mock=is_mock,
+                on_rediagnose=self.diagnose_fault,
+                on_jump_memory=self._jump_to_memory,
+            )
+        else:
+            if is_mock != bool(self._fault_dlg.mock_cb is not None):
+                self._fault_dlg.close()
+                self._fault_dlg = FaultDiagnosisDialog(
+                    self,
+                    self.cfg,
+                    report,
+                    is_mock=is_mock,
+                    on_rediagnose=self.diagnose_fault,
+                    on_jump_memory=self._jump_to_memory,
+                )
+            else:
+                self._fault_dlg.set_report(report)
+        if self._fault_dlg.mock_cb is not None and isinstance(self.backend, MockBackend):
+            idx = self._fault_dlg.mock_cb.findData(getattr(self.backend, "_fault_kind", "healthy"))
+            if idx >= 0:
+                self._fault_dlg.mock_cb.setCurrentIndex(idx)
+        g = self.frameGeometry()
+        self._fault_dlg.move(
+            g.x() + max(20, (g.width() - self._fault_dlg.width()) // 2),
+            g.y() + max(20, (g.height() - self._fault_dlg.height()) // 2),
+        )
+        self._fault_dlg.show()
+        self._fault_dlg.raise_()
+
     def _stop_polling(self) -> None:
         was_running = self._running
         self._running = False
@@ -2937,8 +3123,12 @@ class LiveDebugMainWindow(QWidget):
         self._smp_n = 0
         self._smp_last = 0
         self._sync_hud_and_views()
+        if self._fault_dlg is not None and self._fault_dlg.isVisible():
+            self._fault_dlg.close()
         self.start_btn.setEnabled(False)
         self.pause_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        self.diag_btn.setEnabled(False)
         self._sync_pause_btn()
         self._status_text = "就绪"
         self.conn_btn.setObjectName("primary")
@@ -3791,8 +3981,32 @@ class LiveDebugMainWindow(QWidget):
         self._settings_dlg.show()
         self._settings_dlg.raise_()
 
+    def _auto_start_update_check(self) -> None:
+        if not self._closing:
+            self.start_update_check(interactive=False)
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        self._startup_upd_timer.stop()
         self._replay_timer.stop()
+        for dlg in (
+            self._palette_dlg,
+            self._picker_dlg,
+            self._hist_dlg,
+            self._settings_dlg,
+            self._update_dlg,
+            self._fault_dlg,
+        ):
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        for menu in (self.conn_menu, self.reset_menu):
+            try:
+                menu.close()
+            except Exception:  # noqa: BLE001
+                pass
         self._stop_polling()
         self._dwarf_timer.stop()
         self._elf_watch_timer.stop()

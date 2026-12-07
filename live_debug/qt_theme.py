@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import time
+import weakref
 from pathlib import Path
 from typing import Callable
 
@@ -885,7 +886,7 @@ def prepare_canvas_frame_pix(widget: QWidget, cfg: dict, pw: int, ph: int, dpr: 
     translucent = int(cfg.get("bg_win_opacity", 100)) < 100
     if widget.testAttribute(Qt.WA_OpaquePaintEvent) == translucent:
         widget.setAttribute(Qt.WA_OpaquePaintEvent, not translucent)
-        QTimer.singleShot(0, widget.update)
+        QTimer.singleShot(0, widget, widget.update)
     f_key = (pw, ph, round(dpr, 2), translucent)
     fpix = getattr(widget, "_frame_pix", None)
     if fpix is None or getattr(widget, "_frame_key", None) != f_key:
@@ -1139,22 +1140,20 @@ class _ComboGlassFilter(QObject):
     """Paints a cached multi-layer blurred frosted glass background on QComboBoxPrivateContainer."""
 
     def __init__(self, cont: QWidget, combo: QComboBox) -> None:
-        super().__init__(combo)
-        self._cont = cont
-        self._combo = combo
+        super().__init__(cont)
+        self._combo_ref = weakref.ref(combo)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if obj is not self._cont:
-            return False
         t = event.type()
         if t in (QEvent.Show, QEvent.Hide):
-            setattr(self._cont, "_frosted_cache_data", None)
+            setattr(obj, "_frosted_cache_data", None)
             return False
         if t == QEvent.Paint:
-            p = QPainter(self._cont)
-            backdrop = self._combo.window() if self._combo is not None else None
+            p = QPainter(obj)
+            cb = self._combo_ref()
+            backdrop = cb.window() if cb is not None else None
             paint_frosted_glass(
-                self._cont,
+                obj,
                 p,
                 backdrop=backdrop,
                 cfg=_app_theme_cfg(),
@@ -1165,9 +1164,6 @@ class _ComboGlassFilter(QObject):
             )
             return True
         return False
-
-
-_GLASS_REFS: list[QObject] = []
 
 
 def _polish_combo_popup(cb: QComboBox) -> None:
@@ -1190,9 +1186,7 @@ def _polish_combo_popup(cb: QComboBox) -> None:
         cont.setStyleSheet("#comboPopupFrame { background: transparent; border: none; padding: 0px; }")
         if cont.property("_glass_filter_installed") is not True:
             gf = _ComboGlassFilter(cont, cb)
-            _GLASS_REFS.append(gf)
-            cb.destroyed.connect(lambda _o=None, ref=gf: _GLASS_REFS.remove(ref) if ref in _GLASS_REFS else None)
-            setattr(cb, "_combo_glass_filter", gf)
+            setattr(cont, "_combo_glass_filter", gf)
             cont.setProperty("_glass_filter_installed", True)
             cont.installEventFilter(gf)
 
@@ -2061,6 +2055,13 @@ class RightDrawerController:
         self.drawer._anim_glass_pix = pix
         self.drawer._anim_glass_active = True
 
+    def _schedule_reposition(self) -> None:
+        QTimer.singleShot(
+            0,
+            self.host,
+            lambda wr=weakref.ref(self): (ctrl := wr()) is not None and ctrl.reposition(),
+        )
+
     def toggle(self) -> None:
         self.open = not self.open
         full_w = self.max_allowed_width()
@@ -2075,7 +2076,7 @@ class RightDrawerController:
             self.set_width(tw)
             self.drawer.setVisible(self.open)
             self.reposition()
-            QTimer.singleShot(0, self.reposition)
+            self._schedule_reposition()
             return
 
         if self._anim is not None:
@@ -2096,7 +2097,7 @@ class RightDrawerController:
             else:
                 self.drawer.update()
             self.reposition()
-            QTimer.singleShot(0, self.reposition)
+            self._schedule_reposition()
 
         anim.finished.connect(on_done)
         self._anim = anim
@@ -2108,8 +2109,8 @@ class BackdropRefreshWatcher(QObject):
 
     def __init__(self, widget: QWidget, backdrop: QWidget | None = None, interval_ms: int = 80) -> None:
         super().__init__(widget)
-        self._w = widget
-        self._backdrop = backdrop
+        self._w_ref = weakref.ref(widget)
+        self._bd_ref = weakref.ref(backdrop) if backdrop is not None else None
         self._last_sig: tuple | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
@@ -2120,31 +2121,36 @@ class BackdropRefreshWatcher(QObject):
             self._timer.start()
 
     def _cur_sig(self) -> tuple:
-        bd = self._backdrop if self._backdrop is not None else self._w.parentWidget()
+        w = self._w_ref()
+        if w is None:
+            return ()
+        bd = self._bd_ref() if self._bd_ref is not None else w.parentWidget()
         return _backdrop_state_sig(bd)
 
     def _tick(self) -> None:
-        if not self._w.isVisible():
+        w = self._w_ref()
+        if w is None or not w.isVisible():
             self._timer.stop()
             return
-        if getattr(self._w, "_anim_glass_active", False) or getattr(self._w, "_geom_anim_active", False):
+        if getattr(w, "_anim_glass_active", False) or getattr(w, "_geom_anim_active", False):
             return
-        bd = self._backdrop if self._backdrop is not None else self._w.parentWidget()
-        if getattr(bd, "_win_anims", None) or getattr(bd, "_bulk_anim_active", False):
+        bd = self._bd_ref() if self._bd_ref is not None else w.parentWidget()
+        if bd is None or getattr(bd, "_win_anims", None) or getattr(bd, "_bulk_anim_active", False):
             return
         sig = self._cur_sig()
         if sig != self._last_sig:
             self._last_sig = sig
-            self._w.update()
+            w.update()
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        if obj is self._w:
+        w = self._w_ref()
+        if w is not None and obj is w:
             et = event.type()
             if et == QEvent.Show:
                 self._last_sig = self._cur_sig()
                 if not self._timer.isActive():
                     self._timer.start()
-            elif et in (QEvent.Hide, QEvent.Close):
+            elif et in (QEvent.Hide, QEvent.Close, QEvent.Destroy):
                 self._timer.stop()
                 self._last_sig = None
         return False
@@ -2179,7 +2185,7 @@ class DialogOpenAnimator(QObject):
         get_cfg: Callable[[], dict] | None = None,
         duration_ms: int = 140,
     ) -> None:
-        self._w = dialog
+        self._w_ref = weakref.ref(dialog)
         self._get_cfg = get_cfg
         self._duration_ms = max(40, int(duration_ms))
         self._anim: QVariantAnimation | None = None
@@ -2192,17 +2198,27 @@ class DialogOpenAnimator(QObject):
         app = QApplication.instance()
         return app is not None and app.platformName().lower() != "offscreen"
 
+    def _on_val(self, val) -> None:
+        w = self._w_ref()
+        if w is not None:
+            w.setWindowOpacity(float(val))
+
+    def _on_done(self) -> None:
+        w = self._w_ref()
+        if w is not None:
+            w.setWindowOpacity(1.0)
+
     def _stop_and_restore(self) -> None:
         anim = getattr(self, "_anim", None)
         if anim is not None:
             anim.stop()
             self._anim = None
-        w = getattr(self, "_w", None)
+        w = self._w_ref()
         if w is not None and self._can_fade() and w.windowOpacity() != 1.0:
             w.setWindowOpacity(1.0)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        w = getattr(self, "_w", None)
+        w = self._w_ref()
         if w is None or obj is not w:
             return False
         et = event.type()
@@ -2224,8 +2240,8 @@ class DialogOpenAnimator(QObject):
             anim.setEndValue(1.0)
             anim.setEasingCurve(QEasingCurve.OutCubic)
             if can_fade:
-                anim.valueChanged.connect(lambda v: w.setWindowOpacity(float(v)))
-                anim.finished.connect(lambda: w.setWindowOpacity(1.0))
+                anim.valueChanged.connect(self._on_val)
+                anim.finished.connect(self._on_done)
             self._anim = anim
             self.last_animated = True
             anim.start()
