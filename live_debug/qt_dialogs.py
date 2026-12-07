@@ -138,11 +138,17 @@ class TargetPopover(QDialog):
         on_save_preset: Callable[[str, dict], None] | None = None,
         on_apply_preset: Callable[[str], None] | None = None,
         on_delete_preset: Callable[[str], None] | None = None,
+        active_project: str = "",
+        recent_projects: list[str] | None = None,
+        on_open_project: Callable[[str | None], bool | None] | None = None,
+        on_save_project: Callable[[dict], str | None] | None = None,
+        on_clear_recent_projects: Callable[[], None] | None = None,
+        on_reload_elf: Callable[[dict], None] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("目标配置")
+        self.setWindowTitle("目标与工程配置")
         self.setModal(True)
-        self.setFixedWidth(510)
+        self.setFixedWidth(548)
         self._dlg_anim = DialogOpenAnimator(self)
         self._on_apply = on_apply
         self._last_dir = last_dir
@@ -151,6 +157,11 @@ class TargetPopover(QDialog):
         self._on_save_preset = on_save_preset
         self._on_apply_preset = on_apply_preset
         self._on_delete_preset = on_delete_preset
+        self._recent_projects = [str(p) for p in (recent_projects or []) if str(p).strip()]
+        self._on_open_project = on_open_project
+        self._on_save_project = on_save_project
+        self._on_clear_recent_projects = on_clear_recent_projects
+        self._on_reload_elf = on_reload_elf
         self._loading_preset = False
         self._preset_pending_apply = False
 
@@ -159,12 +170,37 @@ class TargetPopover(QDialog):
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(12)
 
-        hdr = QLabel("目标配置")
+        hdr = QLabel("目标与工程配置")
         hdr.setObjectName("section")
         lay.addWidget(hdr)
 
         form = QFormLayout()
         form.setSpacing(10)
+
+        proj_row = QHBoxLayout()
+        proj_row.setSpacing(6)
+        self.proj_lbl = QLabel(Path(active_project).name if active_project else "未打开独立工程")
+        self.proj_lbl.setToolTip(active_project or "可保存为可移植 .livedebug 工程文件，与团队共享调试布局")
+        if not active_project:
+            self.proj_lbl.setObjectName("muted")
+        self.open_proj_btn = QPushButton("打开…")
+        self.open_proj_btn.setAutoDefault(False)
+        self.open_proj_btn.setEnabled(self._on_open_project is not None)
+        self.open_proj_btn.clicked.connect(lambda: self._trigger_open_project(None))
+        self.recent_proj_btn = QPushButton("最近 ▾")
+        self.recent_proj_btn.setObjectName("ghost")
+        self.recent_proj_btn.setAutoDefault(False)
+        self.recent_proj_btn.setEnabled(self._on_open_project is not None)
+        self.recent_proj_btn.clicked.connect(self._open_recent_projects_menu)
+        self.save_proj_btn = QPushButton("另存为…")
+        self.save_proj_btn.setAutoDefault(False)
+        self.save_proj_btn.setEnabled(self._on_save_project is not None)
+        self.save_proj_btn.clicked.connect(self._trigger_save_project)
+        proj_row.addWidget(self.proj_lbl, 1)
+        proj_row.addWidget(self.open_proj_btn)
+        proj_row.addWidget(self.recent_proj_btn)
+        proj_row.addWidget(self.save_proj_btn)
+        form.addRow("工程档案", proj_row)
 
         preset_row = QHBoxLayout()
         preset_row.setSpacing(6)
@@ -198,9 +234,22 @@ class TargetPopover(QDialog):
         browse_b = QPushButton("浏览…")
         browse_b.setAutoDefault(False)
         browse_b.clicked.connect(self._browse_elf)
+        self.reload_elf_btn = QPushButton("重载")
+        self.reload_elf_btn.setObjectName("ghost")
+        self.reload_elf_btn.setAutoDefault(False)
+        self.reload_elf_btn.setToolTip("立即重新解析当前 ELF 符号表与 DWARF 布局并热更新地址")
+        self.reload_elf_btn.setEnabled(
+            self._on_reload_elf is not None and bool(st["elf"]) and not bool(st["mock"])
+        )
+        self.reload_elf_btn.clicked.connect(self._trigger_reload_elf)
         elf_row.addWidget(self.elf_edit, 1)
         elf_row.addWidget(browse_b)
+        elf_row.addWidget(self.reload_elf_btn)
         form.addRow("固件 ELF", elf_row)
+
+        self.auto_reload_chk = QCheckBox("监听 ELF 变更并自动热重载符号与地址")
+        self.auto_reload_chk.setChecked(bool(st.get("auto_reload_elf", True)))
+        form.addRow("", self.auto_reload_chk)
 
         self.dev_cb = QComboBox()
         self.dev_cb.setEditable(True)
@@ -240,6 +289,9 @@ class TargetPopover(QDialog):
         ):
             sig.connect(self._mark_manual_edit)
 
+        self.elf_edit.textChanged.connect(self._sync_elf_reload_btn)
+        self.mock_chk.toggled.connect(self._sync_elf_reload_btn)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
         cancel_b = QPushButton("取消")
@@ -254,6 +306,14 @@ class TargetPopover(QDialog):
         btns.addWidget(ok_b)
         lay.addLayout(btns)
 
+    def _sync_elf_reload_btn(self, *_args) -> None:
+        can = (
+            self._on_reload_elf is not None
+            and bool(self.elf_edit.text().strip())
+            and not self.mock_chk.isChecked()
+        )
+        self.reload_elf_btn.setEnabled(can)
+
     def _mark_manual_edit(self, *_args) -> None:
         if not self._loading_preset:
             self._preset_pending_apply = False
@@ -265,7 +325,58 @@ class TargetPopover(QDialog):
             "speed": int(self.speed_spin.value()),
             "poll_ms": float(self.poll_spin.value()),
             "mock": bool(self.mock_chk.isChecked()),
+            "auto_reload_elf": bool(self.auto_reload_chk.isChecked()),
         }
+
+    def _trigger_open_project(self, proj_path: str | None) -> None:
+        if self._on_open_project is None:
+            return
+        res = self._on_open_project(proj_path)
+        if res is not False and proj_path is not None:
+            self.accept()
+        elif res is True:
+            self.accept()
+
+    def _open_recent_projects_menu(self) -> None:
+        p = self.parentWidget()
+        cfg = getattr(p, "cfg", None) if p is not None else None
+        menu = make_themed_menu(self, cfg if isinstance(cfg, dict) else None)
+        if not self._recent_projects:
+            a = menu.addAction("(暂无最近工程)")
+            a.setEnabled(False)
+        else:
+            for rp in self._recent_projects[:10]:
+                pp = Path(rp)
+                act = menu.addAction(f"{pp.stem}  ({pp.parent.name or str(pp.parent)})", lambda x=rp: self._trigger_open_project(x))
+                act.setToolTip(rp)
+            if self._on_clear_recent_projects is not None:
+                menu.addSeparator()
+                menu.addAction("清空最近工程记录", self._clear_recent_projects)
+        menu.exec(self.recent_proj_btn.mapToGlobal(self.recent_proj_btn.rect().bottomLeft()))
+
+    def _clear_recent_projects(self) -> None:
+        if self._on_clear_recent_projects is not None:
+            self._on_clear_recent_projects()
+        self._recent_projects.clear()
+
+    def _trigger_save_project(self) -> None:
+        if self._on_save_project is None:
+            return
+        saved = self._on_save_project(self._current_target_dict())
+        if saved:
+            sp = Path(saved)
+            self.proj_lbl.setObjectName("")
+            self.proj_lbl.setText(sp.name)
+            self.proj_lbl.setToolTip(str(sp))
+            self.proj_lbl.style().unpolish(self.proj_lbl)
+            self.proj_lbl.style().polish(self.proj_lbl)
+            if str(sp) in self._recent_projects:
+                self._recent_projects.remove(str(sp))
+            self._recent_projects.insert(0, str(sp))
+
+    def _trigger_reload_elf(self) -> None:
+        if self._on_reload_elf is not None:
+            self._on_reload_elf(self._current_target_dict())
 
     def _refresh_presets(self, select_name: str = "") -> None:
         presets = self._get_presets()
@@ -306,6 +417,8 @@ class TargetPopover(QDialog):
             self.speed_spin.setValue(max(100, min(50000, int(t.get("speed", 4000)))))
             self.poll_spin.setValue(max(0.10, min(5000.0, float(t.get("poll_ms", 4.0)))))
             self.mock_chk.setChecked(bool(t.get("mock", False)))
+            if "auto_reload_elf" in t:
+                self.auto_reload_chk.setChecked(bool(t.get("auto_reload_elf", True)))
         finally:
             self._loading_preset = False
         self._preset_pending_apply = True
@@ -946,6 +1059,10 @@ class SettingsDialog(QDialog):
         self.hss_chk.setChecked(bool(cfg.get("jlink_hss", True)))
         f2.addRow("", self.hss_chk)
 
+        self.auto_reload_elf_chk = QCheckBox("监听当前 ELF 变更并自动热重载符号与地址")
+        self.auto_reload_elf_chk.setChecked(bool(cfg.get("auto_reload_elf", True)))
+        f2.addRow("", self.auto_reload_elf_chk)
+
         self.whz_spin = QSpinBox()
         self.whz_spin.setRange(1, 1000)
         self.whz_spin.setSingleStep(10)
@@ -1136,6 +1253,7 @@ class SettingsDialog(QDialog):
         self.swd_spin.setValue(int(cfg.get("default_speed_khz", 4000)))
         self.poll_spin.setValue(float(cfg.get("default_poll_ms", 4.0)))
         self.hss_chk.setChecked(bool(cfg.get("jlink_hss", True)))
+        self.auto_reload_elf_chk.setChecked(bool(cfg.get("auto_reload_elf", True)))
         self.whz_spin.setValue(int(cfg.get("default_wave_hz", 200)))
         self.hist_spin.setValue(int(cfg.get("hist_seconds", 80)))
         self.archive_chk.setChecked(bool(cfg.get("archive", False)))
@@ -1227,6 +1345,7 @@ class SettingsDialog(QDialog):
         self.cfg["default_speed_khz"] = self.swd_spin.value()
         self.cfg["default_poll_ms"] = float(self.poll_spin.value())
         self.cfg["jlink_hss"] = self.hss_chk.isChecked()
+        self.cfg["auto_reload_elf"] = self.auto_reload_elf_chk.isChecked()
         self.cfg["default_wave_hz"] = self.whz_spin.value()
         self.cfg["hist_seconds"] = float(self.hist_spin.value())
         self.cfg["archive"] = self.archive_chk.isChecked()

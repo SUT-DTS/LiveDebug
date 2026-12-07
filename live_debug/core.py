@@ -207,7 +207,8 @@ THEME_PRESETS: dict[str, tuple[str, dict]] = {
 _CFG_KEYS = (
     "theme", "theme_id", "font_family", "font_size", "log_size",
     "cfg_version", "hist_seconds", "archive", "last_dir",
-    "last_dir_elf", "last_dir_model", "last_dir_csv", "last_dir_svd", "recent_svds",
+    "last_dir_elf", "last_dir_model", "last_dir_csv", "last_dir_svd", "last_dir_project",
+    "recent_svds", "recent_projects", "auto_reload_elf",
     "win_bg", "fg", "entry_bg", "plot_bg", "plot_fg", "grid",
     "btn_bg", "btn_active", "accent", "primary", "primary_active",
     "on_primary", "primary_container", "on_primary_container",
@@ -292,7 +293,8 @@ def load_config() -> dict:
     out = {}
     for k in _CFG_KEYS:
         if k in data and (isinstance(data[k], (str, int, float, bool))
-                          or (k in ("pose_objects", "workspace_windows") and isinstance(data[k], list))
+                          or (k in ("pose_objects", "workspace_windows", "recent_svds", "recent_projects")
+                              and isinstance(data[k], list))
                           or (k == "presets" and isinstance(data[k], dict))):
             out[k] = data[k]
     return out
@@ -353,12 +355,16 @@ def build_initial_config(available_families: set[str] | None = None,
         "bg_dim": 25,
         "bg_win_opacity": 100,
         "recent_svds": [],
+        "recent_projects": [],
+        "auto_reload_elf": True,
     })
     saved = load_config()
     if int(saved.get("cfg_version", 1)) < 7:
         keep = ("theme", "theme_id", "font_family", "font_size", "log_size", "hist_seconds",
                 "archive", "last_dir", "last_dir_elf", "last_dir_model",
-                "last_dir_csv", "last_dir_bg", "last_dir_svd", "recent_svds", "pose_objects", "workspace_windows", "presets", "active_preset",
+                "last_dir_csv", "last_dir_bg", "last_dir_svd", "last_dir_project",
+                "recent_svds", "recent_projects", "auto_reload_elf",
+                "pose_objects", "workspace_windows", "presets", "active_preset",
                 "trail_seconds",
                 "animations", "wave_line_width", "wave_style",
                 "default_poll_ms", "default_speed_khz", "default_wave_hz", "csv_precision",
@@ -930,6 +936,7 @@ class WatchItem:
     last_vals: list = field(default_factory=list)
     fmt: str = "auto"
     _offline: bool = False
+    _missing_sym: bool = False
 
     def __post_init__(self) -> None:
         cap = max(64, int(self.maxlen) * 2) if self.maxlen is not None else 1024
@@ -2879,3 +2886,151 @@ def import_watch_csv(
         "time_source": time_source,
     }
     return items, meta
+
+
+# ------------------------------------------------------------------ DWARF refine & .livedebug profiles
+PROJECT_FILE_EXT = ".livedebug"
+
+
+def refine_vars_with_dwarf(symbols: list[Var], d: dict) -> tuple[int, int, int, int, int]:
+    """Refine symbol Var layouts/dtypes/enums in-place using parsed DWARF type map."""
+    if not d:
+        return 0, 0, 0, 0, 0
+    by_name = {v.name: v for v in symbols}
+    n_struct = n_arr = n_ptr = n_enum = n_refine = 0
+    for name, node in d.items():
+        var = by_name.get(name)
+        if var is None:
+            continue
+        if node.kind in ("struct", "union"):
+            var.is_struct = True
+            var.is_ptr = False
+            var.enum_map = None
+            var.layout = node
+            var.dtype = "u8"
+            var.count = max(1, node.size)
+            n_struct += 1
+        elif node.kind == "ptr":
+            var.is_ptr = True
+            var.is_struct = False
+            var.enum_map = None
+            var.layout = node
+            var.dtype = node.dtype or "u32"
+            var.count = 1
+            n_ptr += 1
+        elif node.kind == "enum":
+            var.is_ptr = False
+            var.is_struct = False
+            var.enum_map = dict(node.enum_map) if node.enum_map else None
+            var.layout = node
+            var.dtype = node.dtype or "i32"
+            var.count = max(1, var.size // max(1, node.size or 4))
+            n_enum += 1
+        elif node.kind == "array" and node.elem is not None:
+            var.is_ptr = False
+            var.layout = node
+            if node.elem.kind in ("base", "enum", "ptr"):
+                var.dtype = node.elem.dtype or "u32"
+                var.count = node.count
+                var.is_struct = False
+                var.enum_map = dict(node.elem.enum_map) if node.elem.enum_map else None
+            else:
+                var.dtype = "u8"
+                var.count = node.count
+                var.enum_map = None
+            n_arr += 1
+        elif node.kind == "base" and var.dtype != node.dtype:
+            var.is_ptr = False
+            var.enum_map = None
+            var.dtype = node.dtype
+            var.count = max(1, var.size // max(1, node.size or 1))
+            var.layout = None
+            n_refine += 1
+    return n_struct, n_arr, n_ptr, n_enum, n_refine
+
+
+def encode_project_path(path: str, base_dir: Path) -> str:
+    """Store paths inside or near ``base_dir`` portably as POSIX relative paths."""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        target = Path(raw).expanduser().resolve()
+        base = base_dir.expanduser().resolve()
+        rel = os.path.relpath(str(target), str(base))
+        posix_rel = Path(rel).as_posix()
+        # Keep short relative paths (up to 3 levels up) for repo portability; far-away system files stay absolute.
+        up_count = sum(1 for part in Path(posix_rel).parts if part == "..")
+        return posix_rel if up_count <= 3 else str(target)
+    except Exception:  # noqa: BLE001
+        return raw
+
+
+def resolve_project_path(raw: str, base_dir: Path) -> str:
+    """Resolve a project-stored path (relative to ``base_dir`` or absolute)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    p = Path(txt).expanduser()
+    if p.is_absolute():
+        return str(p)
+    try:
+        return str((base_dir.expanduser().resolve() / p).resolve())
+    except Exception:  # noqa: BLE001
+        return str(base_dir / p)
+
+
+def _transform_project_paths(snapshot: dict, base_dir: Path, *, encode: bool) -> dict:
+    """Clone project snapshot converting ELF / SVD / 3D mesh paths relative or absolute."""
+    fn = encode_project_path if encode else resolve_project_path
+    out = json.loads(json.dumps(snapshot, ensure_ascii=False))
+    tgt = out.get("target")
+    if isinstance(tgt, dict) and tgt.get("elf"):
+        tgt["elf"] = fn(str(tgt["elf"]), base_dir)
+    wins = out.get("windows")
+    if isinstance(wins, list):
+        for w in wins:
+            if not isinstance(w, dict):
+                continue
+            st = w.get("state")
+            if not isinstance(st, dict):
+                continue
+            if w.get("kind") == "svd" and st.get("svd_path"):
+                st["svd_path"] = fn(str(st["svd_path"]), base_dir)
+            if w.get("kind") == "pose" and isinstance(st.get("pose_objects"), list):
+                for obj in st["pose_objects"]:
+                    if isinstance(obj, dict) and obj.get("file"):
+                        obj["file"] = fn(str(obj["file"]), base_dir)
+    return out
+
+
+def save_project_file(path: str | Path, snapshot: dict) -> Path:
+    """Serialize a multi-project profile snapshot into a portable ``.livedebug`` JSON file."""
+    p = Path(path)
+    if p.suffix.lower() != PROJECT_FILE_EXT:
+        p = p.with_suffix(PROJECT_FILE_EXT)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = _transform_project_paths(snapshot, p.parent, encode=True)
+    payload["format"] = "live-debug-project"
+    payload["version"] = 1
+    payload["name"] = str(payload.get("name") or p.stem)
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def load_project_file(path: str | Path) -> dict:
+    """Load and validate a ``.livedebug`` project file and resolve portable paths."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"工程文件不存在: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or (
+        data.get("format") not in ("live-debug-project", None)
+        and "target" not in data
+    ):
+        raise ValueError(f"无效的 .livedebug 工程文件格式: {p.name}")
+    if "target" not in data and "windows" not in data and "watch" not in data:
+        raise ValueError(f"工程文件缺少必要字段: {p.name}")
+    resolved = _transform_project_paths(data, p.parent, encode=False)
+    resolved.setdefault("name", p.stem)
+    return resolved

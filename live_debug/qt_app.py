@@ -70,8 +70,11 @@ from .core import (
     build_initial_config,
     export_watch_csv,
     import_watch_csv,
+    load_project_file,
+    refine_vars_with_dwarf,
     resolve_var,
     save_config,
+    save_project_file,
     values_at,
     watch_time_bounds,
 )
@@ -115,7 +118,7 @@ class LiveDebugMainWindow(QWidget):
     """Full-screen Material Design 3 HUD debugger window."""
 
     def __init__(self, elf_path: str = "", device: str = "STM32F407IG",
-                 theme_override: str = "") -> None:
+                 theme_override: str = "", project_path: str = "") -> None:
         super().__init__()
         fams = set(QFontDatabase.families())
         self.cfg = build_initial_config(fams)
@@ -128,6 +131,8 @@ class LiveDebugMainWindow(QWidget):
         self.speed_khz = int(self.cfg.get("default_speed_khz", 4000))
         self.poll_ms = float(self.cfg.get("default_poll_ms", 4.0))
         self.mock_mode = False
+        self.project_path: str = ""
+        self.project_name: str = ""
 
         self.backend: Backend | None = None
         self.symbols: list[Var] = []
@@ -182,8 +187,28 @@ class LiveDebugMainWindow(QWidget):
         self._dwarf_result: dict = {}
         self._dwarf_done = threading.Event()
         self._dwarf_applied = False
+        self._dwarf_target_elf: str = ""
         self._dwarf_timer = QTimer(self)
         self._dwarf_timer.timeout.connect(self._check_dwarf)
+
+        # ELF file auto-watch & debounced background hot-reload
+        self._elf_stat: tuple[int, int] | None = None
+        self._elf_pending_stat: tuple[int, int] | None = None
+        self._elf_loading_stat: tuple[int, int] | None = None
+        self._elf_watch_absent: bool = False
+        self._elf_debounce_ms: int = 240
+        self._elf_reload_seq: int = 0
+        self._elf_reload_result: tuple | None = None
+        self._elf_reload_retries: int = 0
+        self._elf_watch_timer = QTimer(self)
+        self._elf_watch_timer.setInterval(600)
+        self._elf_watch_timer.timeout.connect(self._poll_elf_watch)
+        self._elf_debounce_timer = QTimer(self)
+        self._elf_debounce_timer.setSingleShot(True)
+        self._elf_debounce_timer.timeout.connect(self._on_elf_debounce)
+        self._elf_reload_timer = QTimer(self)
+        self._elf_reload_timer.setInterval(60)
+        self._elf_reload_timer.timeout.connect(self._poll_elf_reload)
 
         self._drain_timer = QTimer(self)
         self._drain_timer.setTimerType(Qt.PreciseTimer)
@@ -216,6 +241,14 @@ class LiveDebugMainWindow(QWidget):
         self._build_ui()
         self._apply_cfg()
         self._bind_shortcuts()
+
+        if project_path:
+            self.open_project_path(project_path)
+        elif self.elf_path:
+            self._record_elf_stat()
+            if Path(self.elf_path).is_file():
+                self._refresh_offline_symbols_for_target(start_dwarf=True)
+        self._elf_watch_timer.start()
 
         if (
             bool(self.cfg.get("auto_check_update", True))
@@ -716,6 +749,26 @@ class LiveDebugMainWindow(QWidget):
         menu.addAction("🧱 内存监视 (Hex)", lambda: self._spawn_component("mem"))
         menu.addSeparator()
         menu.addAction("📂 导入 CSV 数据回放…", self._import_csv)
+        menu.addSeparator()
+        menu.addAction("📁 打开工程 (.livedebug)…", self._open_project_dialog)
+        menu.addAction("💾 保存工程 (.livedebug)…", self._save_project_dialog)
+        rmenu = add_themed_submenu(menu, "🗂 最近工程", self.cfg)
+        rec_projs = self._recent_projects()
+        if rec_projs:
+            for rp in rec_projs[:10]:
+                pp = Path(rp)
+                act = rmenu.addAction(
+                    f"{pp.stem}  ({pp.parent.name or str(pp.parent)})",
+                    lambda _chk=False, x=rp: self.open_project_path(x, interactive=True),
+                )
+                act.setToolTip(rp)
+            rmenu.addSeparator()
+            rmenu.addAction("清空最近记录", self._clear_recent_projects)
+        else:
+            empty_act = rmenu.addAction("(暂无最近工程)")
+            empty_act.setEnabled(False)
+        rel_act = menu.addAction("🔄 立即热重载 ELF", lambda: self.reload_elf_symbols(reason="manual", blocking=False))
+        rel_act.setEnabled(not self.mock_mode and bool(self.elf_path) and Path(self.elf_path).is_file())
         if len(self.stage.windows) >= 1:
             menu.addSeparator()
             tmenu = add_themed_submenu(menu, "📐 窗口分屏整理", self.cfg)
@@ -825,6 +878,35 @@ class LiveDebugMainWindow(QWidget):
         self._sync_tm_theme()
 
     # ------------------------------------------------------------------ Target & Logs
+    def _refresh_window_title(self) -> None:
+        base = f"LIVE DEBUG v{__version__}"
+        if self.project_name:
+            self.setWindowTitle(f"{base} — {self.project_name}")
+        else:
+            self.setWindowTitle(base)
+
+    def _recent_projects(self) -> list[str]:
+        raw = self.cfg.get("recent_projects") or []
+        out: list[str] = []
+        for item in raw:
+            s = str(item or "").strip()
+            if s and s not in out:
+                out.append(s)
+        return out[:10]
+
+    def _remember_project(self, path: str | Path) -> None:
+        resolved = str(Path(path).resolve())
+        rec = [p for p in self._recent_projects() if self._norm_elf_key(p) != self._norm_elf_key(resolved)]
+        rec.insert(0, resolved)
+        self.cfg["recent_projects"] = rec[:10]
+        self._remember_dir(resolved, "project")
+        save_config(self.cfg)
+
+    def _clear_recent_projects(self) -> None:
+        self.cfg["recent_projects"] = []
+        save_config(self.cfg)
+        self._log("已清空最近工程记录", "info")
+
     def _refresh_target_pill(self) -> None:
         ms_val = max(0.1, float(self.poll_ms))
         ms_str = f"{ms_val:.2f}".rstrip("0").rstrip(".")
@@ -837,6 +919,9 @@ class LiveDebugMainWindow(QWidget):
             if len(elf) > 20:
                 elf = elf[:17] + "…"
             txt = f"{elf} · {self.device_name} · {hz_str} ▾"
+        if self.project_name:
+            pn = self.project_name if len(self.project_name) <= 14 else (self.project_name[:12] + "…")
+            txt = f"[{pn}] {txt}"
         self.target_btn.setText(txt)
 
     def _open_target_popover(self) -> None:
@@ -848,6 +933,7 @@ class LiveDebugMainWindow(QWidget):
                 "speed": self.speed_khz,
                 "poll_ms": self.poll_ms,
                 "mock": self.mock_mode,
+                "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
             },
             on_apply=self._apply_target_state,
             last_dir=self._last_dir,
@@ -857,6 +943,12 @@ class LiveDebugMainWindow(QWidget):
             on_save_preset=self._save_workspace_preset,
             on_apply_preset=self._apply_workspace_preset,
             on_delete_preset=self._delete_workspace_preset,
+            active_project=self.project_path,
+            recent_projects=self._recent_projects(),
+            on_open_project=self._handle_open_project_action,
+            on_save_project=self._handle_save_project_from_popover,
+            on_clear_recent_projects=self._clear_recent_projects,
+            on_reload_elf=self._handle_reload_elf_from_popover,
         )
         self._target_dlg = pop
         pos = self.target_btn.mapToGlobal(self.target_btn.rect().bottomLeft())
@@ -926,6 +1018,10 @@ class LiveDebugMainWindow(QWidget):
                 c.load_state({"vars": []})
 
         self.cfg["active_preset"] = ""
+        self.project_path = ""
+        self.project_name = ""
+        self._refresh_window_title()
+        self._refresh_target_pill()
         self._sync_hud_and_views()
         if self._palette_dlg is not None and self._palette_dlg.isVisible():
             self._palette_dlg.refresh()
@@ -947,6 +1043,10 @@ class LiveDebugMainWindow(QWidget):
         self.poll_ms = max(0.1, float(st["poll_ms"]))
         self.mock_mode = new_mock
         self._poll_val = self.poll_ms
+        if "auto_reload_elf" in st:
+            self.cfg["auto_reload_elf"] = bool(st["auto_reload_elf"])
+            save_config(self.cfg)
+        self._record_elf_stat()
         self._refresh_target_pill()
         for sv in self._all_views(SvdPeripheralView):
             sv.refresh_svd_choices()
@@ -965,7 +1065,8 @@ class LiveDebugMainWindow(QWidget):
                 if self.elf_path and Path(self.elf_path).is_file():
                     self._start_dwarf_loader(self.elf_path)
             else:
-                self._refresh_offline_symbols_for_target()
+                self._refresh_offline_symbols_for_target(start_dwarf=True)
+            self._record_elf_stat()
             nm = Path(self.elf_path).name if self.elf_path else "未选择"
             self._log(f"已切换目标 ELF ({nm})，已清空旧工程变量", "info")
 
@@ -1010,10 +1111,23 @@ class LiveDebugMainWindow(QWidget):
             })
         return win_records
 
-    def _save_workspace_preset(self, name: str, target_st: dict) -> None:
-        self._apply_target_state(target_st, reset_watches=False)
+    def _capture_profile_snapshot(self, name: str, target_st: dict | None = None) -> dict:
+        if target_st is not None:
+            tgt = dict(target_st)
+        else:
+            tgt = {
+                "elf": self.elf_path,
+                "device": self.device_name,
+                "speed": self.speed_khz,
+                "poll_ms": self.poll_ms,
+                "mock": self.mock_mode,
+                "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
+            }
+        tgt.setdefault("auto_reload_elf", bool(self.cfg.get("auto_reload_elf", True)))
         watch_snap = []
         for it in self.watch:
+            if getattr(it, "_offline", False):
+                continue
             watch_snap.append({
                 "name": it.var.name,
                 "addr": int(it.var.addr),
@@ -1026,29 +1140,57 @@ class LiveDebugMainWindow(QWidget):
                 "is_sub": bool(it.is_sub),
                 "subplot_idx": int(it.subplot_idx),
                 "normalized": bool(it.normalized),
+                "fmt": str(it.fmt or "auto"),
+                "manual": bool(it.var.name.startswith("@")),
             })
         win_records = self._dump_workspace_windows()
-        preset = {
+        return {
             "name": name,
-            "target": dict(target_st),
+            "target": tgt,
             "watch": watch_snap,
             "windows": win_records,
             "hud_x": int(self.cfg.get("hud_x", -1)),
             "hud_y": int(self.cfg.get("hud_y", -1)),
             "hud_collapsed": bool(self.hud._collapsed),
+            "hud_expanded": self.hud.expanded_names(),
+            "collection": {
+                "hist_seconds": float(self.cfg.get("hist_seconds", 80.0)),
+                "archive": bool(self.cfg.get("archive", False)),
+                "wave_hz": int(self.cfg.get("default_wave_hz", 200)),
+                "jlink_hss": bool(self.cfg.get("jlink_hss", True)),
+            },
         }
+
+    def _save_workspace_preset(self, name: str, target_st: dict) -> None:
+        self._apply_target_state(target_st, reset_watches=False)
+        preset = self._capture_profile_snapshot(name, target_st)
         presets = dict(self.cfg.get("presets") or {})
         presets[name] = preset
         self.cfg["presets"] = presets
         self.cfg["active_preset"] = name
-        self.cfg["workspace_windows"] = win_records
+        self.cfg["workspace_windows"] = preset["windows"]
         save_config(self.cfg)
-        self._log(f"已保存工作区预设「{name}」({len(win_records)} 窗口 · {len(watch_snap)} 变量)", "ok")
+        self._log(
+            f"已保存工作区预设「{name}」({len(preset['windows'])} 窗口 · {len(preset['watch'])} 变量)",
+            "ok",
+        )
 
-    def _refresh_offline_symbols_for_target(self) -> None:
+    def _refresh_offline_symbols_for_target(
+        self, start_dwarf: bool = False, sync_dwarf: bool = False
+    ) -> None:
         if self.backend is not None and self.backend.connected:
             self._load_symbols_from_backend()
+            if not self.mock_mode and self.elf_path and Path(self.elf_path).is_file():
+                if sync_dwarf:
+                    try:
+                        d = load_dwarf_types(self.elf_path)
+                        self._apply_dwarf_types(d)
+                    except Exception as exc:  # noqa: BLE001
+                        self._log(f"DWARF 失败: {exc}", "warn")
+                elif start_dwarf:
+                    self._start_dwarf_loader(self.elf_path)
             return
+        self.symbols = []
         if self.mock_mode:
             mock = MockBackend()
             self.symbols = [
@@ -1064,49 +1206,88 @@ class LiveDebugMainWindow(QWidget):
                     Var(s.name, s.addr, s.size, *infer_dtype(s.name, s.size))
                     for s in list_symbols(self.elf_path)
                 ]
+                if sync_dwarf:
+                    d = load_dwarf_types(self.elf_path)
+                    if d:
+                        refine_vars_with_dwarf(self.symbols, d)
+                elif start_dwarf:
+                    self._start_dwarf_loader(self.elf_path)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"预设加载 ELF 符号失败: {exc}", "warn")
         for mv in self._all_views(MemoryHexView):
             mv.refresh_symbol_choices()
 
-    def _apply_workspace_preset(self, name: str) -> None:
-        presets = self.cfg.get("presets") or {}
-        preset = presets.get(name)
-        if not isinstance(preset, dict):
-            return
+    def _apply_profile_snapshot(
+        self,
+        snapshot: dict,
+        *,
+        apply_collection: bool = False,
+        active_preset: str = "",
+        project_path: str = "",
+        project_name: str = "",
+        log_msg: str = "",
+    ) -> None:
         self._stop_polling()
-        tgt = dict(preset.get("target") or {})
+        self._exit_replay(hide_bar=True)
+        tgt = dict(snapshot.get("target") or {})
         need_reconn = (
             self.backend is not None
             and (
                 bool(tgt.get("mock", False)) != isinstance(self.backend, MockBackend)
-                or str(tgt.get("elf", "")) != self.elf_path
+                or self._norm_elf_key(str(tgt.get("elf", ""))) != self._norm_elf_key(self.elf_path)
                 or str(tgt.get("device", "")) != self.device_name
             )
         )
         if need_reconn:
             self._stop_session()
 
-        self._apply_target_state({
+        if apply_collection and isinstance(snapshot.get("collection"), dict):
+            col = snapshot["collection"]
+            if "hist_seconds" in col:
+                self.cfg["hist_seconds"] = max(10.0, min(600.0, float(col["hist_seconds"])))
+            if "archive" in col:
+                self.cfg["archive"] = bool(col["archive"])
+            if "wave_hz" in col:
+                self.cfg["default_wave_hz"] = max(1, min(1000, int(col["wave_hz"])))
+            if "jlink_hss" in col:
+                self.cfg["jlink_hss"] = bool(col["jlink_hss"])
+
+        target_st = {
             "elf": str(tgt.get("elf", "")),
             "device": str(tgt.get("device", "STM32F407IG")),
             "speed": int(tgt.get("speed", 4000)),
             "poll_ms": float(tgt.get("poll_ms", 4.0)),
             "mock": bool(tgt.get("mock", False)),
-        })
-        self._refresh_offline_symbols_for_target()
+        }
+        if "auto_reload_elf" in tgt:
+            target_st["auto_reload_elf"] = bool(tgt["auto_reload_elf"])
+        self._apply_target_state(target_st, reset_watches=False)
+        self._refresh_offline_symbols_for_target(sync_dwarf=True)
+        self._pose_var_cache.clear()
+        self._child_last_vals.clear()
+        self._child_vars.clear()
 
-        # Rebuild watch list from preset using resolved symbols (or cached Var specs)
+        elf_exists = bool(self.elf_path and Path(self.elf_path).is_file())
         new_watch: list[WatchItem] = []
         seen_names: set[str] = set()
-        for w_rec in preset.get("watch") or []:
+        missing_names: list[str] = []
+        for w_rec in snapshot.get("watch") or []:
             if not isinstance(w_rec, dict):
                 continue
             vn = str(w_rec.get("name", "")).strip()
             if not vn or vn in seen_names:
                 continue
-            var = resolve_var(vn, self.symbols, self._child_vars)
-            if var is None and "addr" in w_rec and "dtype" in w_rec:
+            fmt = str(w_rec.get("fmt") or "auto").strip().lower()
+            is_manual = bool(w_rec.get("manual", False)) or vn.startswith("@")
+            resolved = None if is_manual else resolve_var(vn, self.symbols, self._child_vars)
+            missing = False
+            if resolved is not None:
+                var = replace(
+                    resolved,
+                    enum_map=dict(resolved.enum_map) if resolved.enum_map else None,
+                    fmt=fmt,
+                )
+            elif "addr" in w_rec and "dtype" in w_rec:
                 var = Var(
                     name=vn,
                     addr=int(w_rec.get("addr", 0)),
@@ -1114,8 +1295,12 @@ class LiveDebugMainWindow(QWidget):
                     dtype=str(w_rec.get("dtype", "f32")),
                     count=max(1, int(w_rec.get("count", 1))),
                     is_struct=bool(w_rec.get("is_struct", False)),
+                    fmt=fmt,
                 )
-            if var is None:
+                if not is_manual and (self.mock_mode or elf_exists) and self.symbols:
+                    missing = True
+                    missing_names.append(vn)
+            else:
                 continue
             seen_names.add(vn)
             it = WatchItem(
@@ -1126,6 +1311,8 @@ class LiveDebugMainWindow(QWidget):
                 subplot_idx=int(w_rec.get("subplot_idx", 0)),
                 normalized=bool(w_rec.get("normalized", False)),
                 is_sub=bool(w_rec.get("is_sub", False)),
+                fmt=fmt,
+                _missing_sym=missing,
             )
             new_watch.append(it)
         with self._state_lock:
@@ -1140,27 +1327,137 @@ class LiveDebugMainWindow(QWidget):
                     pass
         self.stage.clear_all_windows()
         self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
-        win_recs = preset.get("windows") or []
+        win_recs = snapshot.get("windows") or []
         if isinstance(win_recs, list) and win_recs:
             self._restore_window_list(win_recs, animate=False)
         else:
             self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
 
-        hx = int(preset.get("hud_x", -1))
-        hy = int(preset.get("hud_y", -1))
+        hx = int(snapshot.get("hud_x", -1))
+        hy = int(snapshot.get("hud_y", -1))
         self.cfg["hud_x"], self.cfg["hud_y"] = hx, hy
         self.hud._custom_pos = (hx, hy) if (hx >= 0 and hy >= 0) else None
-        if bool(preset.get("hud_collapsed", False)) != self.hud._collapsed:
+        if bool(snapshot.get("hud_collapsed", False)) != self.hud._collapsed:
             self.hud.toggle_collapse()
         self.hud.reposition()
 
-        self.cfg["active_preset"] = name
+        self.cfg["active_preset"] = active_preset
+        self.project_path = project_path
+        self.project_name = project_name
         self.cfg["workspace_windows"] = self._dump_workspace_windows()
         self._sync_view_watches(sync_ui=False)
         self._rebuild_taskbar()
         self._sync_hud_and_views()
+        self.hud.expand_names(list(snapshot.get("hud_expanded") or []))
+        self._record_elf_stat()
+        self._refresh_target_pill()
+        self._refresh_window_title()
+        self._update_status_bar()
         save_config(self.cfg)
-        self._log(f"已应用工作区预设「{name}」", "ok")
+        if missing_names:
+            self._log(f"工程内部分变量在当前 ELF 未找到: {', '.join(missing_names)}", "warn")
+        if log_msg:
+            self._log(log_msg, "ok")
+
+    def _apply_workspace_preset(self, name: str) -> None:
+        presets = self.cfg.get("presets") or {}
+        preset = presets.get(name)
+        if not isinstance(preset, dict):
+            return
+        self._apply_profile_snapshot(
+            preset,
+            apply_collection=False,
+            active_preset=name,
+            project_path="",
+            project_name="",
+            log_msg=f"已应用工作区预设「{name}」",
+        )
+
+    def save_project_path(self, path: str | Path, target_st: dict | None = None) -> Path:
+        """Save current target, watch list, HUD state, and windows to a portable ``.livedebug`` file."""
+        if target_st is not None:
+            self._apply_target_state(target_st, reset_watches=False)
+        name = Path(path).stem or "LiveDebugProject"
+        snap = self._capture_profile_snapshot(name, target_st)
+        out_path = save_project_file(path, snap)
+        self.project_path = str(out_path.resolve())
+        self.project_name = str(snap.get("name") or out_path.stem)
+        self._remember_project(self.project_path)
+        self._refresh_target_pill()
+        self._refresh_window_title()
+        self._log(
+            f"已保存工程文件「{out_path.name}」({len(snap['windows'])} 窗口 · {len(snap['watch'])} 变量)",
+            "ok",
+        )
+        return out_path
+
+    def open_project_path(self, path: str | Path, interactive: bool = False) -> bool:
+        """Load a ``.livedebug`` project file and restore target, watches, HUD, and windows."""
+        try:
+            proj = load_project_file(path)
+            resolved = str(Path(path).resolve())
+            pname = str(proj.get("name") or Path(resolved).stem)
+            self._apply_profile_snapshot(
+                proj,
+                apply_collection=True,
+                active_preset="",
+                project_path=resolved,
+                project_name=pname,
+                log_msg=f"已打开工程「{Path(resolved).name}」({len(proj.get('windows') or [])} 窗口 · {len(proj.get('watch') or [])} 变量)",
+            )
+            self._remember_project(resolved)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"打开工程失败: {exc}", "error")
+            if interactive:
+                show_message_box(self, "warning", "打开工程失败", str(exc))
+            return False
+
+    def _open_project_dialog(self) -> bool:
+        p = ask_open_file(
+            self,
+            "打开 LiveDebug 工程",
+            self._last_dir("project"),
+            "LiveDebug 工程 (*.livedebug);;JSON (*.json);;所有文件 (*)",
+        )
+        if not p:
+            return False
+        return self.open_project_path(p, interactive=True)
+
+    def _save_project_dialog(self, target_st: dict | None = None) -> str | None:
+        base_dir = self.project_path or str(
+            Path(self._last_dir("project"))
+            / f"{(Path(self.elf_path).stem if self.elf_path else 'live_debug_project')}.livedebug"
+        )
+        p = ask_save_file(
+            self,
+            "保存 LiveDebug 工程",
+            base_dir,
+            "LiveDebug 工程 (*.livedebug);;所有文件 (*)",
+        )
+        if not p:
+            return None
+        out = self.save_project_path(p, target_st=target_st)
+        return str(out)
+
+    def _handle_open_project_action(self, proj_path: str | None) -> bool:
+        if proj_path:
+            return self.open_project_path(proj_path, interactive=True)
+        return self._open_project_dialog()
+
+    def _handle_save_project_from_popover(self, target_st: dict) -> str | None:
+        return self._save_project_dialog(target_st=target_st)
+
+    def _handle_reload_elf_from_popover(self, target_st: dict) -> None:
+        new_elf = self._norm_elf_key(str(target_st.get("elf", "")))
+        cur_elf = self._norm_elf_key(self.elf_path)
+        if new_elf and new_elf != cur_elf:
+            self._apply_target_state(target_st, reset_watches=True)
+            return
+        if "auto_reload_elf" in target_st:
+            self.cfg["auto_reload_elf"] = bool(target_st["auto_reload_elf"])
+            save_config(self.cfg)
+        self.reload_elf_symbols(reason="manual", blocking=True)
 
     def _delete_workspace_preset(self, name: str) -> None:
         presets = dict(self.cfg.get("presets") or {})
@@ -1453,6 +1750,7 @@ class LiveDebugMainWindow(QWidget):
         self._dwarf_result = {}
         self._dwarf_done = threading.Event()
         self._dwarf_applied = False
+        self._dwarf_target_elf = self._norm_elf_key(elf_path)
         self._log("解析 DWARF 调试信息…", "info")
 
         def worker() -> None:
@@ -1469,7 +1767,7 @@ class LiveDebugMainWindow(QWidget):
         self._dwarf_timer.start(250)
 
     def _check_dwarf(self) -> None:
-        if self.backend is None:
+        if self.mock_mode or not self.elf_path or self._norm_elf_key(self.elf_path) != self._dwarf_target_elf:
             self._dwarf_timer.stop()
             return
         if self._dwarf_done.is_set() and not self._dwarf_applied:
@@ -1480,88 +1778,232 @@ class LiveDebugMainWindow(QWidget):
                 self._log(f"DWARF 失败: {err}", "warn")
             self._apply_dwarf_types(self._dwarf_result)
 
-    def _apply_dwarf_types(self, d: dict) -> None:
-        if not d:
-            self._log("DWARF: 无类型信息", "info")
-            return
-        by_name = {v.name: v for v in self.symbols}
-        n_struct = n_arr = n_ptr = n_enum = n_refine = 0
-        for name, node in d.items():
-            var = by_name.get(name)
-            if var is None:
-                continue
-            if node.kind in ("struct", "union"):
-                var.is_struct = True
-                var.is_ptr = False
-                var.enum_map = None
-                var.layout = node
-                var.dtype = "u8"
-                var.count = max(1, node.size)
-                n_struct += 1
-            elif node.kind == "ptr":
-                var.is_ptr = True
-                var.is_struct = False
-                var.enum_map = None
-                var.layout = node
-                var.dtype = node.dtype or "u32"
-                var.count = 1
-                n_ptr += 1
-            elif node.kind == "enum":
-                var.is_ptr = False
-                var.is_struct = False
-                var.enum_map = dict(node.enum_map) if node.enum_map else None
-                var.layout = node
-                var.dtype = node.dtype or "i32"
-                var.count = max(1, var.size // max(1, node.size or 4))
-                n_enum += 1
-            elif node.kind == "array" and node.elem is not None:
-                var.is_ptr = False
-                var.layout = node
-                if node.elem.kind in ("base", "enum", "ptr"):
-                    var.dtype = node.elem.dtype or "u32"
-                    var.count = node.count
-                    var.is_struct = False
-                    var.enum_map = dict(node.elem.enum_map) if node.elem.enum_map else None
-                else:
-                    var.dtype = "u8"
-                    var.count = node.count
-                    var.enum_map = None
-                n_arr += 1
-            elif node.kind == "base" and var.dtype != node.dtype:
-                var.is_ptr = False
-                var.enum_map = None
-                var.dtype = node.dtype
-                var.count = max(1, var.size // max(1, node.size or 1))
-                var.layout = None
-                n_refine += 1
-        self._log(
-            f"DWARF: {n_struct} 结构体 / {n_arr} 数组 / {n_ptr} 指针 / {n_enum} 枚举 / {n_refine} 修正",
-            "info",
-        )
-        for it in self.watch:
-            nv = by_name.get(it.var.name)
-            if nv is not None:
-                it.var.is_struct = nv.is_struct
-                it.var.is_ptr = nv.is_ptr
-                it.var.enum_map = dict(nv.enum_map) if nv.enum_map else None
-                it.var.bit_offset = nv.bit_offset
-                it.var.bit_size = nv.bit_size
-                it.var.layout = nv.layout
-                it.var.dtype = nv.dtype
-                it.var.count = nv.count
-                it.set_display_format(it.fmt)
+    def _rebind_watches_to_symbols(self, *, update_missing: bool) -> tuple[int, int, list[str]]:
+        relocated = 0
+        kept = 0
+        missing: list[str] = []
+        with self._state_lock:
+            for it in self.watch:
+                if getattr(it, "_offline", False) or it.var.name.startswith("@"):
+                    continue
+                nv = resolve_var(it.var.name, self.symbols)
+                if nv is not None:
+                    changed = (
+                        it.var.addr != nv.addr
+                        or it.var.size != nv.size
+                        or it.var.dtype != nv.dtype
+                        or it.var.count != nv.count
+                        or it.var.deref_offsets != nv.deref_offsets
+                        or it.var.ptr_root != nv.ptr_root
+                        or it.var.bit_offset != nv.bit_offset
+                        or it.var.bit_size != nv.bit_size
+                    )
+                    it.var = replace(
+                        nv,
+                        enum_map=dict(nv.enum_map) if nv.enum_map else None,
+                        fmt=it.fmt,
+                    )
+                    it.set_display_format(it.fmt)
+                    it._missing_sym = False
+                    if changed:
+                        relocated += 1
+                    else:
+                        kept += 1
+                elif update_missing:
+                    it._missing_sym = True
+                    missing.append(it.var.name)
+        return relocated, kept, missing
+
+    def _refresh_after_symbol_reload(self) -> None:
+        self._sync_hud_and_views()
+        self.hud.refresh_expanded_children()
         self._sync_view_watches(sync_ui=False)
         self._sync_hud_and_views()
         if self._palette_dlg is not None and self._palette_dlg.isVisible():
             self._palette_dlg.refresh()
-        if self._palette_dlg is not None and self._palette_dlg.isVisible():
-            self._palette_dlg.refresh()
+        if self._hist_dlg is not None and self._hist_dlg.isVisible():
+            self._hist_dlg.refresh_vars()
+            self._hist_dlg.refresh_table()
         for pv in self._all_views(PoseView):
             pv.refresh_symbol_choices()
         for xv in self._all_views(XYPlotView):
             xv.refresh_symbol_choices()
         for mv in self._all_views(MemoryHexView):
             mv.refresh_symbol_choices()
+            if self._backend_connected():
+                mv.refresh_memory()
+
+    def _apply_dwarf_types(self, d: dict) -> None:
+        if not d:
+            self._log("DWARF: 无类型信息", "info")
+            return
+        n_struct, n_arr, n_ptr, n_enum, n_refine = refine_vars_with_dwarf(self.symbols, d)
+        self._log(
+            f"DWARF: {n_struct} 结构体 / {n_arr} 数组 / {n_ptr} 指针 / {n_enum} 枚举 / {n_refine} 修正",
+            "info",
+        )
+        self._rebind_watches_to_symbols(update_missing=False)
+        self._refresh_after_symbol_reload()
+
+    @staticmethod
+    def _get_elf_stat(path: str) -> tuple[int, int] | None:
+        raw = str(path or "").strip()
+        if not raw:
+            return None
+        try:
+            st = Path(raw).stat()
+            return int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _is_valid_elf_header(path: str) -> bool:
+        try:
+            with open(path, "rb") as f:
+                return f.read(4) == b"\x7fELF"
+        except OSError:
+            return False
+
+    def _record_elf_stat(self) -> None:
+        self._elf_pending_stat = None
+        self._elf_loading_stat = None
+        self._elf_reload_retries = 0
+        if self.mock_mode or not self.elf_path:
+            self._elf_stat = None
+            self._elf_watch_absent = False
+            return
+        st = self._get_elf_stat(self.elf_path)
+        self._elf_stat = st
+        self._elf_watch_absent = (st is None)
+
+    def _poll_elf_watch(self) -> None:
+        if self.mock_mode or not self.cfg.get("auto_reload_elf", True) or not self.elf_path:
+            return
+        st = self._get_elf_stat(self.elf_path)
+        if st is None:
+            return
+        if self._elf_stat is None and not self._elf_watch_absent:
+            self._elf_stat = st
+            return
+        if st != self._elf_stat and st != self._elf_loading_stat:
+            if st != self._elf_pending_stat:
+                self._elf_pending_stat = st
+                self._elf_reload_retries = 0
+                self._elf_debounce_timer.start(max(40, int(self._elf_debounce_ms)))
+
+    def _on_elf_debounce(self) -> None:
+        if self.mock_mode or not self.cfg.get("auto_reload_elf", True) or not self.elf_path:
+            return
+        st = self._get_elf_stat(self.elf_path)
+        if st is None:
+            return
+        if st != self._elf_pending_stat:
+            self._elf_pending_stat = st
+            self._elf_debounce_timer.start(max(40, int(self._elf_debounce_ms)))
+            return
+        if not self._is_valid_elf_header(self.elf_path):
+            if self._elf_reload_retries < 4:
+                self._elf_reload_retries += 1
+                self._elf_debounce_timer.start(max(60, int(self._elf_debounce_ms)))
+            return
+        self.reload_elf_symbols(reason="auto", blocking=False)
+
+    @staticmethod
+    def _parse_elf_full(elf_path: str) -> tuple[list[Var], dict]:
+        syms = [
+            Var(s.name, s.addr, s.size, *infer_dtype(s.name, s.size))
+            for s in list_symbols(elf_path)
+        ]
+        dwarf = load_dwarf_types(elf_path)
+        if dwarf:
+            refine_vars_with_dwarf(syms, dwarf)
+        return syms, dwarf
+
+    def _apply_hot_reloaded_elf(
+        self,
+        syms: list[Var],
+        new_stat: tuple[int, int] | None,
+        reason: str,
+    ) -> None:
+        self._dwarf_timer.stop()
+        self._dwarf_applied = True
+        self._elf_stat = new_stat
+        self._elf_pending_stat = None
+        self._elf_loading_stat = None
+        self._elf_watch_absent = False
+        self._elf_reload_retries = 0
+
+        self.symbols = syms
+        relocated, kept, missing = self._rebind_watches_to_symbols(update_missing=True)
+        self._pose_var_cache.clear()
+        self._child_last_vals.clear()
+        self._refresh_after_symbol_reload()
+
+        nm = Path(self.elf_path).name if self.elf_path else "ELF"
+        tag = "ELF 热重载" if reason == "auto" else "ELF 重载"
+        msg = f"{tag}完成 ({nm}): {len(syms)} 符号 · 重定位 {relocated} · 保持 {kept}"
+        if missing:
+            msg += f" · 缺失 {len(missing)} ({', '.join(missing[:5])})"
+            self._log(msg, "warn")
+        else:
+            self._log(msg, "ok")
+
+    def reload_elf_symbols(self, reason: str = "manual", blocking: bool = False) -> bool:
+        """Re-parse the active ELF symbol/DWARF tables and seamlessly relocate watches."""
+        if self.mock_mode or not self.elf_path:
+            return False
+        p = Path(self.elf_path)
+        if not p.is_file() or not self._is_valid_elf_header(self.elf_path):
+            self._log("ELF 重载跳过: 文件不可读或尚不完整", "warn")
+            return False
+        elf_key = self._norm_elf_key(self.elf_path)
+        st = self._get_elf_stat(self.elf_path)
+        if blocking:
+            try:
+                syms, _d = self._parse_elf_full(self.elf_path)
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"ELF 重载失败: {exc}", "warn")
+                return False
+            self._apply_hot_reloaded_elf(syms, st, reason)
+            return True
+
+        self._elf_reload_seq += 1
+        seq = self._elf_reload_seq
+        self._elf_loading_stat = st
+        self._elf_reload_result = None
+
+        def worker() -> None:
+            try:
+                syms, _d = self._parse_elf_full(self.elf_path)
+                self._elf_reload_result = (seq, elf_key, st, syms, None, reason)
+            except Exception as exc:  # noqa: BLE001
+                self._elf_reload_result = (seq, elf_key, st, None, exc, reason)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._elf_reload_timer.start()
+        return True
+
+    def _poll_elf_reload(self) -> None:
+        res = self._elf_reload_result
+        if res is None:
+            return
+        self._elf_reload_timer.stop()
+        self._elf_reload_result = None
+        seq, elf_key, st, syms, err, reason = res
+        if seq != self._elf_reload_seq or elf_key != self._norm_elf_key(self.elf_path):
+            return
+        self._elf_loading_stat = None
+        if err is not None:
+            if isinstance(err, (EOFError, OSError)) and self._elf_reload_retries < 2:
+                self._elf_reload_retries += 1
+                self._elf_pending_stat = self._get_elf_stat(self.elf_path)
+                self._elf_debounce_timer.start(max(120, int(self._elf_debounce_ms)))
+                return
+            self._elf_stat = st
+            self._log(f"ELF 热重载失败: {err}", "warn")
+            return
+        if syms is not None:
+            self._apply_hot_reloaded_elf(syms, st, reason)
 
     # ------------------------------------------------------------------ Watch management
     def _use_archive(self) -> bool:
@@ -2505,21 +2947,38 @@ class LiveDebugMainWindow(QWidget):
         self.conn_btn.style().polish(self.conn_btn)
         self._update_status_bar()
 
+    @staticmethod
+    def _belongs_to_var_names(cid: str, root_names: set[str]) -> bool:
+        if not root_names:
+            return False
+        if cid in root_names:
+            return True
+        bare = cid.lstrip("*")
+        if bare in root_names:
+            return True
+        return any(
+            cid.startswith((off + "[", off + ".", off + "->"))
+            or bare.startswith((off + "[", off + ".", off + "->"))
+            or cid.startswith(f"(*{off})")
+            for off in root_names
+        )
+
     def _live_watch_vars_locked(self) -> tuple[list[Var], list[tuple[str, Var]]]:
-        """Return live (non-offline) watch roots and expanded HUD children."""
-        offline_names = {w.var.name for w in self.watch if getattr(w, "_offline", False)}
+        """Return live (non-offline, non-missing) watch roots and expanded HUD children."""
+        skip_names = {
+            w.var.name
+            for w in self.watch
+            if getattr(w, "_offline", False) or getattr(w, "_missing_sym", False)
+        }
         roots = [
             w.var for w in self.watch
-            if w.var.total_bytes > 0 and w.var.name not in offline_names
+            if w.var.total_bytes > 0 and w.var.name not in skip_names
         ]
         root_names = {v.name for v in roots}
         child_pairs = [
             (cid, v) for cid, v in self._child_vars.items()
             if cid not in root_names and v.total_bytes > 0
-            and not any(
-                cid == off or cid.startswith(off + "[") or cid.startswith(off + ".")
-                for off in offline_names
-            )
+            and not self._belongs_to_var_names(cid, skip_names)
         ]
         return roots, child_pairs
 
@@ -3336,6 +3795,9 @@ class LiveDebugMainWindow(QWidget):
         self._replay_timer.stop()
         self._stop_polling()
         self._dwarf_timer.stop()
+        self._elf_watch_timer.stop()
+        self._elf_debounce_timer.stop()
+        self._elf_reload_timer.stop()
         self._upd_timer.stop()
         t = self._thread
         if t is not None and t.is_alive():
@@ -3368,11 +3830,16 @@ def main() -> None:
     mp.freeze_support()
 
     parser = argparse.ArgumentParser(description="live_debug GUI")
+    parser.add_argument("project_pos", nargs="?", default="", help="Optional .livedebug project file")
+    parser.add_argument("--project", default="", help=".livedebug project file path")
     parser.add_argument("--elf", default="", help="ELF/AXF path")
     parser.add_argument("--device", default="STM32F407IG", help="J-Link device name")
     parser.add_argument("--theme", default="", choices=["", "light", "dark"],
                         help="startup theme override")
     args = parser.parse_args()
+    proj_path = str(args.project or "").strip()
+    if not proj_path and str(args.project_pos or "").strip().lower().endswith(".livedebug"):
+        proj_path = str(args.project_pos).strip()
 
     import sys
 
@@ -3380,6 +3847,11 @@ def main() -> None:
     app.setApplicationName("live-debug")
     app.setApplicationDisplayName("Live Debug")
     app.setDesktopFileName("live-debug")
-    win = LiveDebugMainWindow(elf_path=args.elf, device=args.device, theme_override=args.theme)
+    win = LiveDebugMainWindow(
+        elf_path=args.elf,
+        device=args.device,
+        theme_override=args.theme,
+        project_path=proj_path,
+    )
     win.show()
     sys.exit(app.exec())

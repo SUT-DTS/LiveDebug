@@ -971,7 +971,11 @@ class HudWatchOverlay(QFrame):
             else:
                 row = self._root_rows[it.var.name]
                 row.var = it.var
-                row.setToolTip(_var_tooltip(it.var))
+                if getattr(it, "_missing_sym", False):
+                    row.setToolTip(f"{_var_tooltip(it.var)}\n⚠ 当前 ELF 符号表中已不存在")
+                    row.set_value_text("缺失")
+                else:
+                    row.setToolTip(_var_tooltip(it.var))
                 row.set_color(it.color)
                 row.set_wave_visible(it.visible)
                 if self._has_win_tags:
@@ -1087,6 +1091,40 @@ class HudWatchOverlay(QFrame):
             self._all_child_by_name.pop(crow.var.name, None)
             self.list_lay.removeWidget(crow)
             crow.deleteLater()
+
+    def expanded_names(self) -> list[str]:
+        """Return currently expanded root and nested child variable paths in display order."""
+        out: list[str] = []
+
+        def _walk(row: WatchRowWidget) -> None:
+            if row._expanded:
+                out.append(row.var.name)
+            for crow in self._direct_children.get(row.var.name, []):
+                _walk(crow)
+
+        for rw in self._ordered_root_rows():
+            _walk(rw)
+        return out
+
+    def expand_names(self, names: list[str]) -> None:
+        """Expand matching HUD rows cleanly along parent->child order."""
+        for nm in names or []:
+            row = self._root_rows.get(nm) or self._all_child_by_name.get(nm)
+            if row is not None and not row._expanded:
+                self._toggle_expand(row.var, row)
+
+    def refresh_expanded_children(self) -> None:
+        """Rebuild expanded descendant rows from updated parent Var addresses/layouts."""
+        expanded = self.expanded_names()
+        if not expanded:
+            return
+        for rw in self._ordered_root_rows():
+            if rw._expanded:
+                self._remove_descendants(rw.var.name)
+                rw.set_expanded(False)
+        self.expand_names(expanded)
+        self._on_children_changed(dict(self._child_vars))
+        self.reposition()
 
     def _toggle_expand(self, var: Var, row: WatchRowWidget) -> None:
         parent_name = var.name
