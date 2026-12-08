@@ -636,9 +636,11 @@ class TestOpenOCDAndGdbBackends(unittest.TestCase):
                 blobs = be.read_regions([r1, r2])
                 self.assertEqual(blobs[id(r1)], struct.pack("<I", 0x12345678))
                 self.assertAlmostEqual(struct.unpack("<f", blobs[id(r2)])[0], -2.5, places=5)
-            # Compiled proc `_ld_p` registered only ONCE across repeated polls of the same layout
+            # Compiled proc `_ld_p` registered only ONCE and called directly as raw `_ld_p`
             proc_defs = [c for c in srv.commands_seen if "proc _ld_p " in c]
             self.assertEqual(len(proc_defs), 1)
+            raw_calls = [c for c in srv.commands_seen if c.strip() == "_ld_p"]
+            self.assertEqual(len(raw_calls), 4)
 
             # Changing region layout redefines `_ld_p`; TCP reconnect invalidates cache cleanly
             r3 = ReadRegion(addr=0x2000_01C0, size=4)

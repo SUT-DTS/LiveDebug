@@ -1288,11 +1288,17 @@ class OpenOCDBackend(_CoreDebugMixin):
                     layout_key = (prefix, tuple((a0, nw) for _, a0, nw, _ in spans))
                     try:
                         if self._cached_region_proc_key != layout_key:
-                            proc_def = f'proc _ld_p {{}} {{return "{"|".join(parts_body)}"}}'
+                            joined = "|".join(parts_body)
+                            proc_def = (
+                                f'proc _ld_p {{}} {{if {{[catch {{set _r "{joined}"}} _e]}} '
+                                f'{{return "ERR:$_e"}}; return "OK:$_r"}}'
+                            )
                             tcl.eval_checked(proc_def)
                             self._cached_region_proc_key = layout_key
-                        res_str = tcl.eval_checked("_ld_p")
-                        parsed = _parse_batched_read_chunks(spans, res_str)
+                        raw_res = tcl.eval_raw("_ld_p").rstrip("\r\n")
+                        if not raw_res.startswith("OK:"):
+                            raise RuntimeError(raw_res or "OpenOCD _ld_p 失败")
+                        parsed = _parse_batched_read_chunks(spans, raw_res[3:])
                         if parsed is not None:
                             return parsed
                     except (TimeoutError, ConnectionError, OSError):

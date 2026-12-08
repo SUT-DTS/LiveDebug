@@ -67,8 +67,8 @@ from .core import (
     HIST_LIMIT_MIN,
     LIGHT_THEME,
     PALETTE,
+    PollPacer,
     WatchItem,
-    advance_poll_pacing,
     build_initial_config,
     export_watch_csv,
     import_watch_csv,
@@ -3402,9 +3402,8 @@ class LiveDebugMainWindow(QWidget):
         seen_pause_epoch = self._pause_epoch
         is_mock = isinstance(self.backend, MockBackend)
         is_jlink = isinstance(self.backend, JLinkBackend)
-        next_deadline = time.monotonic()
+        pacer = PollPacer()
         last_period = max(0.0001, float(self._poll_val) / 1000.0)
-        pacing_ready = False
         prev_switch_interval: float | None = None
         try:
             prev_switch_interval = sys.getswitchinterval()
@@ -3424,7 +3423,7 @@ class LiveDebugMainWindow(QWidget):
                 period = max(0.0001, float(self._poll_val) / 1000.0)
                 if abs(period - last_period) > 1e-9:
                     last_period = period
-                    pacing_ready = False
+                    pacer.reset()
                 if _paused_or_epoch_changed():
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
@@ -3433,8 +3432,7 @@ class LiveDebugMainWindow(QWidget):
                     last_hss_data_mono = time.monotonic()
                     seen_pause_epoch = self._pause_epoch
                     last_t = max(0.0, float(self._last_sample_t))
-                    pacing_ready = False
-                    next_deadline = time.monotonic() + period
+                    pacer.reset()
                     if self._paused:
                         time.sleep(0.02)
                         continue
@@ -3462,7 +3460,7 @@ class LiveDebugMainWindow(QWidget):
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
                         hss_key = None
-                    pacing_ready = False
+                    pacer.reset()
                     time.sleep(0.02)
                     continue
 
@@ -3634,7 +3632,7 @@ class LiveDebugMainWindow(QWidget):
                 if regions and all(not b for b in blobs):
                     t_after = time.monotonic()
                     swd_err_streak += 1
-                    pacing_ready = False
+                    pacer.reset()
                     if swd_err_streak >= 10 and not swd_err_warned:
                         swd_err_warned = True
                         hint = (
@@ -3661,12 +3659,10 @@ class LiveDebugMainWindow(QWidget):
                 t_s = max(last_t, ((t_before + t_after) * 0.5) - self._t0)
                 last_t = t_s
 
-                skip_inc, sleep_until, next_deadline, pacing_ready = advance_poll_pacing(
+                skip_inc, sleep_until = pacer.step(
                     t_before,
                     t_after,
                     period,
-                    next_deadline,
-                    pacing_ready,
                     is_mock=is_mock,
                     adaptive=bool(self.cfg.get("adaptive_poll_pace", False)),
                 )
@@ -3684,10 +3680,11 @@ class LiveDebugMainWindow(QWidget):
                 if not _should_stop():
                     self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
-                delay = sleep_until - time.monotonic()
-                min_sleep = min(0.00012, period * 0.4)
-                if delay >= min_sleep:
-                    time.sleep(delay)
+                req_sleep = pacer.compute_sleep_s(sleep_until, time.monotonic(), period)
+                if req_sleep > 0.0:
+                    t_slp0 = time.monotonic()
+                    time.sleep(req_sleep)
+                    pacer.record_sleep(req_sleep, time.monotonic() - t_slp0, period)
         finally:
             if prev_switch_interval is not None:
                 try:
@@ -3799,11 +3796,12 @@ class LiveDebugMainWindow(QWidget):
             if hasattr(self.stage, "visible_windows")
             else [sw for sw in self.stage.windows if not sw.minimized]
         )
+        high_rate = bool(self._running and not self._paused and float(self._poll_val) <= 2.0)
         vis_waves = [sw.content for sw in vis_wins if isinstance(sw.content, WaveView)]
         if vis_waves and self._wave_dirty:
             hz = max(1.0, min(1000.0, max(w.canvas.display_hz for w in vis_waves)))
-            # Cap GUI OpenGL FBO readback to <= 125 FPS so setting display_hz=1000 never starves SWD polling
-            gate_w = max(0.008, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
+            # Keep smooth <= 66 FPS (wave) / <= 31 FPS (3D) during >= 500 Hz SWD acquisition to cut OpenGL GIL load
+            gate_w = max(0.015 if high_rate else 0.008, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
             if now - self._last_wave_draw >= gate_w:
                 self._last_wave_draw = now
                 self._wave_dirty = False
@@ -3813,7 +3811,8 @@ class LiveDebugMainWindow(QWidget):
         vis_poses = [sw.content for sw in vis_wins if isinstance(sw.content, PoseView)]
         if vis_poses and self._pose_dirty:
             cost = max(p.canvas.pose_cost for p in vis_poses)
-            gate_p = max(0.016 if vis_waves else 0.008, min(0.25, cost * 1.10))
+            min_p = 0.032 if (vis_waves and high_rate) else (0.016 if vis_waves else 0.008)
+            gate_p = max(min_p, min(0.25, cost * 1.10))
             if now - self._last_pose_draw >= gate_p:
                 self._last_pose_draw = now
                 self._pose_dirty = False

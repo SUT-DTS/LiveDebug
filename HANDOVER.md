@@ -83,20 +83,20 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **38,446 行 Python 代码**（核心包 **30,697** 行 + 测试 **7,749** 行）。
+目前 `live_debug/` 与 `tests/` 合计 **38,555 行 Python 代码**（核心包 **30,773** 行 + 测试 **7,782** 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
 | 文件 | 行数 | 核心职责与主要类/符号 |
 | :--- | :---: | :--- |
-| [core.py](live_debug/core.py) | 3079 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容、含 `default_probe`/`default_probe_target`/`recent_svds`/`recent_projects`/`auto_reload_elf`/`adaptive_poll_pace`）；无级连跳拍计算 `advance_poll_pacing()`（含自适应 1 周期相位追赶容错）；DWARF 展开 `children_of`/`resolve_var` 与共用精炼 `refine_vars_with_dwarf`；`WatchItem`（含 `_offline`/`_missing_sym` 标记、环形+归档+金字塔+`set_display_format`）；`decimate_watch_item`；时光机历史查找 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合；CSV 导出/导入与 `.livedebug` 便携工程读写 `save_project_file`/`load_project_file` |
+| [core.py](live_debug/core.py) | 3150 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容、含 `default_probe`/`default_probe_target`/`recent_svds`/`recent_projects`/`auto_reload_elf`/`adaptive_poll_pace`）；双环闭环节拍与自适应 `sleep` 过冲校准 `PollPacer`（解耦跳拍遥测与 10 周期追赶窗口）；DWARF 展开 `children_of`/`resolve_var` 与共用精炼 `refine_vars_with_dwarf`；`WatchItem`（含 `_offline`/`_missing_sym` 标记、环形+归档+金字塔+`set_display_format`）；`decimate_watch_item`；时光机历史查找 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合；CSV 导出/导入与 `.livedebug` 便携工程读写 `save_project_file`/`load_project_file` |
 | [backend.py](live_debug/backend.py) | 1949 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`、`trigger_mock_fault`/`reset_core` 与 `_seed_demo_peripherals()` 模拟 `RCC`/`GPIOA`/`TIM1`/`USART1`）与 Windows/Linux `JLinkBackend`（HSS + SWD + MMIO 边界保护 + 序列号/IP 指定 + STM32 封装后缀自动归一化/连接失败自动释放 USB 句柄 + `halt_core`/`resume_core`/`reset_core`/`read_fault_context`） |
-| [probes.py](live_debug/probes.py) | 2650 | `#26` 多探针抽象与扩展层：`PROBE_DEFS` / `normalize_probe_id` / `create_probe_backend` / `discover_connected_probes`（融合 `pyocd`、`probe-rs list`、`ST-LINK_gdbserver -q` 与 Linux USB sysfs）；`_PipeTailDrainer` 持续管道排水防子进程 `pipe_write` 阻塞；`OpenOCDTclClient` + `OpenOCDBackend`（CubeIDE/系统 OpenOCD 自动发现、编译缓存 `proc _ld_p` 批量 `read_memory` 与重连/布局失效重置、0.11 `mdw`/`mdb` 回退、`host:6666` 直连）；`GdbRspClient`（`QStartNoAckMode`、RLE、`target.xml`+`xi:include`、`X`/`M`、`qRcmd`）+ `GdbServerBackend` / `ProbeRsBackend` / `STLinkGdbServerBackend` / `PyOCDBackend` / `MultiProbeRouterBackend` 与 Cortex-M `_CoreDebugMixin` |
+| [probes.py](live_debug/probes.py) | 2656 | `#26` 多探针抽象与扩展层：`PROBE_DEFS` / `normalize_probe_id` / `create_probe_backend` / `discover_connected_probes`（融合 `pyocd`、`probe-rs list`、`ST-LINK_gdbserver -q` 与 Linux USB sysfs）；`_PipeTailDrainer` 持续管道排水防子进程 `pipe_write` 阻塞；`OpenOCDTclClient` + `OpenOCDBackend`（CubeIDE/系统 OpenOCD 自动发现、内建 `OK:`/`ERR:` 的编译缓存 `proc _ld_p` 6 字节裸调用及重连/布局失效重置、0.11 `mdw`/`mdb` 回退、`host:6666` 直连）；`GdbRspClient`（`QStartNoAckMode`、RLE、`target.xml`+`xi:include`、`X`/`M`、`qRcmd`）+ `GdbServerBackend` / `ProbeRsBackend` / `STLinkGdbServerBackend` / `PyOCDBackend` / `MultiProbeRouterBackend` 与 Cortex-M `_CoreDebugMixin` |
 | [elfsyms.py](live_debug/elfsyms.py) | 657 | `Symbol`、`TypeNode`、`CodeLocation`、`CodeResolver`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`load_code_resolver`/`resolve_code_addresses`（`SHF_EXECINSTR` + Thumb 位掩码 + DWARF2–5 行号）、`infer_dtype` |
 | [fault.py](live_debug/fault.py) | 520 | `#15` Cortex-M HardFault 一键诊断核心：`MOCK_FAULT_SCENARIOS`、`FaultFinding`、`FaultReport`、`analyze_fault_snapshot()`、`format_fault_report()`，解码 `HFSR`/`MMFSR`/`BFSR`/`UFSR`、`MMFAR`/`BFAR` 地址区段与邻近变量匹配、堆叠 `PC`/`LR` 及栈回溯候选地址源码定位 |
 | [svd.py](live_debug/svd.py) | 881 | 标准 CMSIS-SVD XML 解析器（`SvdDevice`/`SvdPeripheral`/`SvdRegister`/`SvdField`/`parse_svd_xml`/`load_svd_file`，支持 `derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 与枚举解码）、`discover_svd_files` 本机 STM32CubeIDE/Ozone 自动发现（跳过 `<256B` 内核占位符、按最近使用与芯片型号排序）、位域 RMW 编解码及内置 `build_mock_svd_device()` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 4214 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、无级连跳拍节拍调度/GIL 切换优化 (`0.5 ms`) 与自适应极速选项 `adaptive_poll_pace`、实测 Hz 状态栏诊断提示、有界日志缓存/队列背压与 `_drain_queue` 125 Hz (`8 ms`) 时间片排空及 `125 FPS` (`gate_w >= 8 ms`) 波形重绘封顶、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
+| [qt_app.py](live_debug/qt_app.py) | 4213 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、`PollPacer` 闭环追赶调度/EWMA `sleep_bias` 补偿/GIL 切换优化 (`0.5 ms`) 与自适应极速选项 `adaptive_poll_pace`、实测 Hz 状态栏诊断提示、有界日志缓存/队列背压与 `_drain_queue` 125 Hz (`8 ms`) 排空及高采降载渲染 (`<= 66/31 FPS`)、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
 | [qt_workspace.py](live_debug/qt_workspace.py) | 1195 | `WorkspaceStage`（`WA_OpaquePaintEvent=True`、主题签名全同步 `backdrop_sig`、无残影 `_SnapPreviewOverlay`/`_TopSnapBar`、`_geom_anim_active`/`_bulk_anim_active` 快照过渡调度）与 `WorkspaceSubWindow`（壳体保持非不透明及分离时即时 `_restack_overlays()` 防止标题栏/边距残影） |
 | [qt_wave.py](live_debug/qt_wave.py) | 2713 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
 | [qt_plots.py](live_debug/qt_plots.py) | 1418 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
@@ -119,11 +119,11 @@
 | [test_dwarf.py](tests/test_dwarf.py) | 100 | DWARF 类型解析与结构体成员推导 |
 | [test_filedialog.py](tests/test_filedialog.py) | 22 | 历史文件对话框基础校验 |
 | [test_mesh3mf.py](tests/test_mesh3mf.py) | 129 | 3MF 解析与顶点聚类抽稀、缓存逻辑 |
-| [test_multiprobes.py](tests/test_multiprobes.py) | 1125 | `#26` 多探针识别归一化/脚本映射、OpenOCD Tcl 0.12 批量与 `_ld_p` 编译过程缓存复用/失效及 0.11 `mdw`/`mdb` 回退、`GdbRspClient`（`NoAck`/RLE/`target.xml`+`xi:include`/`M` 写入/CoreDebug）、`PyOCDBackend`、`ProbeRsBackend`、路由失效转移、子进程管道排水/超时恢复、有界日志/队列防卡死及主窗实时采集与工程恢复 |
+| [test_multiprobes.py](tests/test_multiprobes.py) | 1127 | `#26` 多探针识别归一化/脚本映射、OpenOCD Tcl 0.12 批量与 `_ld_p` 6 字节裸过程缓存复用/失效及 0.11 `mdw`/`mdb` 回退、`GdbRspClient`（`NoAck`/RLE/`target.xml`+`xi:include`/`M` 写入/CoreDebug）、`PyOCDBackend`、`ProbeRsBackend`、路由失效转移、子进程管道排水/超时恢复、有界日志/队列防卡死及主窗实时采集与工程恢复 |
 | [test_pose.py](tests/test_pose.py) | 84 | 欧拉角/四元数矩阵转换与姿态绑定 |
 | [test_project_and_elf_reload.py](tests/test_project_and_elf_reload.py) | 409 | `#17` 真实 GCC DWARF-4 ELF 防抖自动热重载（地址搬迁、结构体成员偏移变化、缺失符号停止读取、恢复重新挂接）与 `.livedebug` 相对路径移植/Profile 切换集成测试 |
 | [test_reset_and_hardfault.py](tests/test_reset_and_hardfault.py) | 378 | `#15` 真实 GCC DWARF-4/DWARF-5 ELF 代码行号解析（含 Thumb 位掩码）、J-Link `Reset & Run`/`Reset & Halt`、`read_fault_context` 栈帧展开与健康自动恢复、全异常位解码、STM32 型号后缀归一化及失败释放 USB 句柄回归验证 |
-| [test_sampling_engine.py](tests/test_sampling_engine.py) | 376 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义、`advance_poll_pacing` 无级连跳拍、瞬态抖动恢复与 `adaptive_poll_pace` 开关全链路测试 |
+| [test_sampling_engine.py](tests/test_sampling_engine.py) | 407 | 连续地址块合并读 `coalesce_read_regions`、HSS 描述符与 Mock 时钟暂停/恢复语义、`PollPacer` 休眠抖动/USB 1ms 帧惩罚抗降频、瞬态抖动恢复与 `adaptive_poll_pace` 开关全链路测试 |
 | [test_svd_and_mem.py](tests/test_svd_and_mem.py) | 554 | `#16` SVD 解析（`derivedFrom`/`<dim>`/`cluster`/3 种位域/`readAction`）、`discover_svd_files` 发现与匹配优先级、下拉切换与取消回滚、`SvdPeripheralView` MMIO 安全读与 RMW 写回、`MemoryHexView` 多位宽/delta 高亮/单元写回/`.bin`&`.txt` 导出，及主窗集成测试 |
 | [test_wave_history_perf.py](tests/test_wave_history_perf.py) | 318 | `WatchItem` 存储/归档/Min-Max 金字塔抽稀、CSV 无损导出与性能基准 |
 | [test_symbols_formats_and_anims.py](tests/test_symbols_formats_and_anims.py) | 362 | GCC DWARF-4/2 真实 ELF 指针环/位域/枚举解析、动态指针追踪与防野指针、RMW 位域写入、多进制/Q15 曲线缩放及 `DialogOpenAnimator` |
@@ -153,7 +153,8 @@
 17. `e9bf55e`：修复长期运行 OpenOCD / GDB 子进程因 `stdout` 管道 64 KB 写满触发内核 `pipe_write` 阻塞卡死与 Tcl/GDB 超时脏流级联阻塞问题；同步限制日志块上限 (`1500`)、`250 Hz` 定时器与时间片排空防高刷 UI 假死，并修复错误弹窗换行裁切
 18. `9b83458`：优化高频 SWD 轮询与修复跨探针持续「跳拍」——修正 `_poll_loop` 未按 `skip_inc` 推进 `next_t` 引发的 `1+2+3+4` 级联虚增计数，改用 `advance_poll_pacing` 重锚定与 OS 唤醒抖动容错；新增 OpenOCD Jim Tcl 编译过程缓存 `proc _ld_p` 降包耗时；新增「超限自动按探针极速采样」配置 (`adaptive_poll_pace`) 与状态栏实测/目标频率悬停诊断提示
 19. `3c99cc6`：修复 `adaptive` 模式在 GUI/OS 瞬间抖动后丢弃相位导致 1000 Hz 实测掉至 ~677 Hz 的问题，改为保留 1 周期追赶窗口；采集期间降低 Python GIL 切换间隔至 `0.5 ms`、`_drain_timer` 调整为 `8 ms` (`125 Hz`) 并跳过 `< 120 us` 易触发 USB/OS 抖动的微睡眠；同步隔离 `test_multiprobes.py` OpenOCD 失败测试避免接触本机在连硬件探针
-20. 本轮提交：将波形 `gate_w` 屏幕重绘上限封顶至 `125 FPS` (`>= 8 ms`)，防止用户误设 `wave_hz = 1000` 触发 333 次/秒 OpenGL FBO 读回占用 ~77% CPU 抢占 SWD 轮询，并在设置及波形参数框补充显示帧率与真实采样率分离说明
+20. `2f94e27`：将波形 `gate_w` 屏幕重绘上限封顶至 `125 FPS` (`>= 8 ms`)，防止用户误设 `wave_hz = 1000` 触发 333 次/秒 OpenGL FBO 读回占用 ~77% CPU 抢占 SWD 轮询，并在设置及波形参数框补充显示帧率与真实采样率分离说明
+21. 本轮提交：彻底解决设置 `2000 Hz`/`1000 Hz` 反掉速为 `1000 Hz`/`600 Hz` 的问题——新增 `PollPacer` 将跳拍计数时钟与节拍追赶时钟彻底分离（保留 10 周期追赶信用，不再因 `skip_inc` 丢弃相位陷入反复睡眠-失帧循环）并加入 EWMA `sleep_bias` 唤醒过冲自适应抵消；将 `_ld_p` 升级为自包 `catch` 的 6 字节裸调用；`>= 500 Hz` 采集中将波形/3D 界面刷新动态降载至 `~66/31 FPS`，实测 CPU 由 ~80% 降至 ~46% 且 `2000 Hz`/`1000 Hz` 稳跑满标称频率
 
 ---
 
@@ -238,7 +239,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **115 项** 自动化测试通过（`Ran 115 tests in 97.502s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
+- 最近一次实测已确认全部 **115 项** 自动化测试通过（`Ran 115 tests in 91.679s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实硬件端到端联调**：J-Link（`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径）、ST-Link / CMSIS-DAP / OpenOCD / probe-rs（多探针真机 Attach 实时采样、`halt_core()` / `resume_core()` / `reset_core()` / `read_fault_context()`）、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。

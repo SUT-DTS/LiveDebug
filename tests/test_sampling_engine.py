@@ -22,7 +22,7 @@ from live_debug.backend import (
     coalesce_read_regions,
     pack_value,
 )
-from live_debug.core import WatchItem, advance_poll_pacing
+from live_debug.core import PollPacer, WatchItem, advance_poll_pacing
 from live_debug.qt_app import LiveDebugMainWindow
 from live_debug.qt_dialogs import SettingsDialog, TargetPopover
 
@@ -311,6 +311,37 @@ class TestSamplingEngine(unittest.TestCase):
             self.assertEqual(skip, 0)
             t = max(t + rtt, sleep_until)
         self.assertLessEqual(t, 0.022)  # ~1000 Hz average preserved (did not drop to ~650 Hz!)
+
+        # PollPacer sustains exact 2000 Hz & 1000 Hz despite sleep stalls / USB 1 ms SOF waits
+        import random
+
+        for model in ("stall", "usb"):
+            for target_hz, exp_min_hz in ((10000, 2100), (2000, 1950), (1000, 990)):
+                p_tgt = 1.0 / target_hz
+                pacer = PollPacer()
+                t_sim = 0.0
+                slept_prev = False
+                rng = random.Random(1)
+                for _ in range(1200):
+                    tb = t_sim
+                    rtt = 0.00105 if (model == "usb" and slept_prev) else 0.00045
+                    ta = tb + rtt
+                    _sk, su = pacer.step(tb, ta, p_tgt, is_mock=False, adaptive=False)
+                    req_slp = pacer.compute_sleep_s(su, ta, p_tgt)
+                    if req_slp > 0.0:
+                        slept_prev = True
+                        overshoot = (
+                            rng.uniform(0.0018, 0.0032)
+                            if model == "stall"
+                            else rng.uniform(0.00015, 0.00040)
+                        )
+                        actual_slp = req_slp + overshoot
+                        t_sim = ta + actual_slp
+                        pacer.record_sleep(req_slp, actual_slp, p_tgt)
+                    else:
+                        slept_prev = False
+                        t_sim = ta
+                self.assertGreaterEqual(1200.0 / t_sim, exp_min_hz)
 
         # 4) UI integration: TargetPopover & SettingsDialog persist adaptive_poll_pace & clear skip badge
         _ensure_app()

@@ -433,6 +433,78 @@ def build_initial_config(available_families: set[str] | None = None,
     return cfg
 
 
+class PollPacer:
+    """Closed-loop SWD polling pacer with separate skip-telemetry & learned sleep-bias compensation.
+
+    Keeping ``_pace_dl`` decoupled from telemetry skip resets lets a probe that hits transient
+    GUI/GIL stalls or USB 1 ms SOF waits catch right back up to target Hz instead of discarding
+    credit and permanently dropping e.g. 2000 -> 1000 Hz or 1000 -> 600 Hz.
+    """
+
+    def __init__(self) -> None:
+        self.ready = False
+        self._pace_dl = 0.0
+        self._stat_dl = 0.0
+        self.sleep_bias = 0.0
+
+    def reset(self) -> None:
+        self.ready = False
+        self._pace_dl = 0.0
+        self._stat_dl = 0.0
+        self.sleep_bias = 0.0
+
+    def step(
+        self,
+        t_before: float,
+        t_after: float,
+        period: float,
+        *,
+        is_mock: bool = False,
+        adaptive: bool = False,
+    ) -> tuple[int, float]:
+        p = max(1e-4, float(period))
+        if not self.ready:
+            self.ready = True
+            next_start = t_before + p
+            dl = max(t_after, next_start) + p
+            self._pace_dl = dl
+            self._stat_dl = dl
+            return (0, next_start)
+
+        tol = max(0.0005, min(0.0015, p * 0.20))
+        over_stat = t_after - self._stat_dl
+        skip_inc = 0
+        s_step = 1
+        if not adaptive and not is_mock and over_stat > (p + tol):
+            skip_inc = max(1, int((over_stat - tol) // p))
+            s_step = 1 + skip_inc
+        self._stat_dl += s_step * p
+        if is_mock and (t_after - self._stat_dl) > p:
+            self._stat_dl = t_after + p
+
+        over_pace = t_after - self._pace_dl
+        max_debt = max(0.004, min(0.025, 10.0 * p))
+        if over_pace > max_debt:
+            self._pace_dl = t_after
+            return (skip_inc, t_after)
+        sleep_until = self._pace_dl
+        self._pace_dl += p
+        return (skip_inc, sleep_until)
+
+    def compute_sleep_s(self, sleep_until: float, now: float, period: float) -> float:
+        p = max(1e-4, float(period))
+        raw_delay = sleep_until - now
+        adj_delay = raw_delay - self.sleep_bias
+        min_sleep = min(0.00022, p * 0.45)
+        return adj_delay if adj_delay >= min_sleep else 0.0
+
+    def record_sleep(self, requested_s: float, actual_s: float, period: float) -> None:
+        p = max(1e-4, float(period))
+        overshoot = max(0.0, float(actual_s) - float(requested_s))
+        capped = min(overshoot, min(0.0015, p * 0.60))
+        self.sleep_bias = 0.8 * self.sleep_bias + 0.2 * capped
+
+
 def advance_poll_pacing(
     t_before: float,
     t_after: float,
@@ -453,7 +525,6 @@ def advance_poll_pacing(
     over = t_after - next_deadline
     if adaptive:
         if over > p:
-            # Cap catch-up slack to ~1 period so slow probes run flat-out while transient GUI/OS jitter recovers target Hz
             return (0, t_after, t_after, True)
         return (0, next_deadline, next_deadline + p, True)
 
