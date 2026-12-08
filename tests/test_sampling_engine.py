@@ -402,6 +402,89 @@ class TestSamplingEngine(unittest.TestCase):
                 os.environ["XDG_CONFIG_HOME"] = old_xdg
             tmp_cfg.cleanup()
 
+    def test_poll_pacer_recovers_after_periodic_gui_stalls(self) -> None:
+        p_tgt = 1.0 / 2000.0
+        pacer = PollPacer()
+        t_sim = 0.0
+        for i in range(1200):
+            tb = t_sim
+            # Every 32nd poll simulates a 6.5 ms X11/OpenGL stall (> old 5 ms max_debt, within new 20 ms)
+            rtt = 0.0065 if (i > 0 and i % 32 == 0) else 0.000266
+            ta = tb + rtt
+            _sk, su = pacer.step(tb, ta, p_tgt, is_mock=False, adaptive=False)
+            req_slp = pacer.compute_sleep_s(su, ta, p_tgt)
+            if req_slp > 0.0:
+                overshoot = 0.005 if (i % 64 == 0) else 0.00018
+                actual_slp = req_slp + overshoot
+                t_sim = ta + actual_slp
+                pacer.record_sleep(req_slp, actual_slp, p_tgt)
+            else:
+                t_sim = ta
+        self.assertGreaterEqual(1200.0 / t_sim, 1950.0)
+        self.assertLessEqual(pacer.sleep_bias, min(0.0020, p_tgt * 0.80) + 1e-12)
+
+    def test_wave_canvas_sibling_expose_blits_cache_without_gl_render(self) -> None:
+        from PySide6.QtCore import QRect
+        from live_debug.core import DARK_THEME
+        from live_debug.qt_wave import WaveCanvasWidget
+
+        _ensure_app()
+        cfg = {**DARK_THEME, "wave_line_width": 2.0}
+        it = WatchItem(Var("sig", 0x2000_0000, 4, "f32", 1), color="#20c0ff")
+        for t, y in ((0.0, 0.0), (0.5, 1.0), (1.0, 0.5)):
+            it.append_sample(t, [y], b"")
+
+        canvas = WaveCanvasWidget(get_watch=lambda: [it], get_cfg=lambda: cfg)
+        try:
+            canvas.resize(420, 260)
+            canvas.show()
+            _ensure_app().processEvents()
+            canvas.fit_width = True
+            canvas.render_style = "折线"
+            canvas.grab()
+            self.assertIsNotNone(canvas._frame_pix)
+            self.assertFalse(canvas._frame_pix.isNull())
+            self.assertFalse(canvas._explicit_dirty)
+
+            paint_calls = 0
+            gl_calls = 0
+            orig_paint = canvas.paintEvent
+            orig_render = canvas._gl.render_subplot_batches
+
+            def spy_paint(ev):
+                nonlocal paint_calls
+                paint_calls += 1
+                return orig_paint(ev)
+
+            def spy_render(*args, **kwargs):
+                nonlocal gl_calls
+                gl_calls += 1
+                return orig_render(*args, **kwargs)
+
+            canvas.paintEvent = spy_paint
+            canvas._gl.render_subplot_batches = spy_render
+            # Sibling HUD/overlay composite expose touches a sub-rect with _explicit_dirty=False -> cached blit
+            canvas.repaint(QRect(8, 8, 180, 60))
+            self.assertEqual(paint_calls, 1)
+            self.assertEqual(gl_calls, 0)
+
+            # Full grab() (e.g. offscreen snapshot tests after property edits) still runs full GL render
+            canvas.render_style = "散点"
+            canvas.grab()
+            self.assertEqual(gl_calls, 1)
+            self.assertFalse(canvas._explicit_dirty)
+
+            # Explicit canvas.update() marks dirty so even a partial paint invokes full GL render
+            canvas.update()
+            self.assertTrue(canvas._explicit_dirty)
+            canvas.repaint(QRect(8, 8, 180, 60))
+            self.assertGreaterEqual(paint_calls, 3)
+            self.assertEqual(gl_calls, 2)
+            self.assertFalse(canvas._explicit_dirty)
+        finally:
+            canvas.cleanup()
+            canvas.close()
+
 
 if __name__ == "__main__":
     unittest.main()

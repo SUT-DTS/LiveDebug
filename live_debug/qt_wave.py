@@ -509,6 +509,7 @@ class WaveCanvasWidget(QWidget):
         self._panes: list[tuple[int, float, float, float, float]] = []
         self._frame_pix: QPixmap | None = None
         self._frame_key: tuple[int, int, float] = (0, 0, 1.0)
+        self._explicit_dirty: bool = True
         self._grid_base_pix: QPixmap | None = None
         self._grid_base_key: tuple | None = None
         self._font_axis = mono_font(8)
@@ -1102,12 +1103,31 @@ class WaveCanvasWidget(QWidget):
             self.on_win_changed(self.win_secs)
         self.update()
 
+    def update(self, *args) -> None:  # noqa: N802
+        self._explicit_dirty = True
+        super().update(*args)
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         w, h = self.width(), self.height()
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
         if paint_cached_canvas_frame(self, pw, ph, dpr):
             return
+        fpix = self._frame_pix
+        if (
+            not self._explicit_dirty
+            and _event is not None
+            and _event.rect() != self.rect()
+            and fpix is not None
+            and not fpix.isNull()
+            and isinstance(self._frame_key, tuple)
+            and self._frame_key[:3] == (pw, ph, round(dpr, 2))
+        ):
+            # Sibling HUD/overlay composite expose: blit cached bitmap instead of re-running OpenGL toImage()
+            sp = QPainter(self)
+            sp.drawPixmap(0, 0, fpix)
+            return
+        self._explicit_dirty = False
 
         cfg = self._get_cfg()
         translucent = int(cfg.get("bg_win_opacity", 100)) < 100

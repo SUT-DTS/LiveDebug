@@ -483,7 +483,7 @@ class PollPacer:
             self._stat_dl = t_after + p
 
         over_pace = t_after - self._pace_dl
-        max_debt = max(0.004, min(0.025, 10.0 * p))
+        max_debt = max(0.015, min(0.050, 40.0 * p))
         if over_pace > max_debt:
             self._pace_dl = t_after
             return (skip_inc, t_after)
@@ -500,7 +500,7 @@ class PollPacer:
     def record_sleep(self, requested_s: float, actual_s: float, period: float) -> None:
         p = max(1e-4, float(period))
         overshoot = max(0.0, float(actual_s) - float(requested_s))
-        capped = min(overshoot, min(0.0015, p * 0.60))
+        capped = min(overshoot, min(0.0020, p * 0.80))
         self.sleep_bias = 0.8 * self.sleep_bias + 0.2 * capped
 
 
