@@ -2125,6 +2125,7 @@ class WaveView(QWidget):
         self.hz_spin.setSingleStep(10)
         self.hz_spin.setValue(int(cfg.get("default_wave_hz", 200)))
         self.hz_spin.setSuffix(" Hz")
+        self.hz_spin.setToolTip("仅控制屏幕重绘帧率（建议 60~120 Hz，内置 125 FPS 上限）；不影响后台采样频率")
         self.hz_spin.valueChanged.connect(self._on_hz)
         form.addRow("刷新率", self.hz_spin)
         bl.addLayout(form)

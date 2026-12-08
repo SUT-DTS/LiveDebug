@@ -3802,7 +3802,8 @@ class LiveDebugMainWindow(QWidget):
         vis_waves = [sw.content for sw in vis_wins if isinstance(sw.content, WaveView)]
         if vis_waves and self._wave_dirty:
             hz = max(1.0, min(1000.0, max(w.canvas.display_hz for w in vis_waves)))
-            gate_w = max(0.003, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
+            # Cap GUI OpenGL FBO readback to <= 125 FPS so setting display_hz=1000 never starves SWD polling
+            gate_w = max(0.008, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
             if now - self._last_wave_draw >= gate_w:
                 self._last_wave_draw = now
                 self._wave_dirty = False
@@ -3812,7 +3813,7 @@ class LiveDebugMainWindow(QWidget):
         vis_poses = [sw.content for sw in vis_wins if isinstance(sw.content, PoseView)]
         if vis_poses and self._pose_dirty:
             cost = max(p.canvas.pose_cost for p in vis_poses)
-            gate_p = max(0.014 if vis_waves else 0.008, min(0.25, cost * 1.10))
+            gate_p = max(0.016 if vis_waves else 0.008, min(0.25, cost * 1.10))
             if now - self._last_pose_draw >= gate_p:
                 self._last_pose_draw = now
                 self._pose_dirty = False

@@ -83,7 +83,7 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **38,443 行 Python 代码**（核心包 **30,694** 行 + 测试 **7,749** 行）。
+目前 `live_debug/` 与 `tests/` 合计 **38,446 行 Python 代码**（核心包 **30,697** 行 + 测试 **7,749** 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
@@ -96,14 +96,14 @@
 | [fault.py](live_debug/fault.py) | 520 | `#15` Cortex-M HardFault 一键诊断核心：`MOCK_FAULT_SCENARIOS`、`FaultFinding`、`FaultReport`、`analyze_fault_snapshot()`、`format_fault_report()`，解码 `HFSR`/`MMFSR`/`BFSR`/`UFSR`、`MMFAR`/`BFAR` 地址区段与邻近变量匹配、堆叠 `PC`/`LR` 及栈回溯候选地址源码定位 |
 | [svd.py](live_debug/svd.py) | 881 | 标准 CMSIS-SVD XML 解析器（`SvdDevice`/`SvdPeripheral`/`SvdRegister`/`SvdField`/`parse_svd_xml`/`load_svd_file`，支持 `derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 与枚举解码）、`discover_svd_files` 本机 STM32CubeIDE/Ozone 自动发现（跳过 `<256B` 内核占位符、按最近使用与芯片型号排序）、位域 RMW 编解码及内置 `build_mock_svd_device()` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 4213 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、无级连跳拍节拍调度/GIL 切换优化 (`0.5 ms`) 与自适应极速选项 `adaptive_poll_pace`、实测 Hz 状态栏诊断提示、有界日志缓存/队列背压与 `_drain_queue` 125 Hz (`8 ms`) 时间片排空、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
+| [qt_app.py](live_debug/qt_app.py) | 4214 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、无级连跳拍节拍调度/GIL 切换优化 (`0.5 ms`) 与自适应极速选项 `adaptive_poll_pace`、实测 Hz 状态栏诊断提示、有界日志缓存/队列背压与 `_drain_queue` 125 Hz (`8 ms`) 时间片排空及 `125 FPS` (`gate_w >= 8 ms`) 波形重绘封顶、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
 | [qt_workspace.py](live_debug/qt_workspace.py) | 1195 | `WorkspaceStage`（`WA_OpaquePaintEvent=True`、主题签名全同步 `backdrop_sig`、无残影 `_SnapPreviewOverlay`/`_TopSnapBar`、`_geom_anim_active`/`_bulk_anim_active` 快照过渡调度）与 `WorkspaceSubWindow`（壳体保持非不透明及分离时即时 `_restack_overlays()` 防止标题栏/边距残影） |
-| [qt_wave.py](live_debug/qt_wave.py) | 2712 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
+| [qt_wave.py](live_debug/qt_wave.py) | 2713 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
 | [qt_plots.py](live_debug/qt_plots.py) | 1418 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
 | [qt_pose.py](live_debug/qt_pose.py) | 2173 | `PoseView`、`PoseCanvasWidget`；多进程模型加载、GPU OpenGL/CPU 回退 3D 渲染、轨迹跟踪、时光机历史轨迹切片渲染与鼠标悬停/点击反向定位波形，及平滑透视缓存 |
 | [qt_mem_svd.py](live_debug/qt_mem_svd.py) | 1160 | `#16` 工作区组件：`SvdPeripheralView`（SVD 下拉自动发现/最近记录/导入、双行自适应工具栏、外设筛选、MMIO 逐寄存器安全读与 `WO`/`readAction` 跳过、1-bit 翻转/枚举/RMW 写入与差异高亮、跳转内存）与 `MemoryHexView`（双行工具栏、`8/16/32-bit` LE、`128B–4KB` 分页、符号/`*ptr` 跳转、ASCII 列、delta 高亮、双击写回与 `.bin`/`.txt` 导出） |
 | [qt_hud.py](live_debug/qt_hud.py) | 1197 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`expanded_names`/`refresh_expanded_children`、缺失符号提示、`retainSizeWhenHidden` 防遮挡行内写入、底栏「导入/导出」入口、右键格式/枚举/3D 绑定/内存跳转、单驱动折叠动画） |
-| [qt_dialogs.py](live_debug/qt_dialogs.py) | 3313 | `TargetPopover`（含 `#26` 多探针下拉选择/序列号地址、`扫描` 自动识别探针、`mock_chk` 双向同步、`adaptive_chk` 超限极速自适应开关，以及 `.livedebug` 工程档案、最近工程与 ELF 热重载）、`SymbolPaletteDialog`、`HistoryDialog`、`SettingsDialog`、`CurveFitDialog`、`IntervalSpectrumDialog`、`FaultDiagnosisDialog`、`UpdateDialog` |
+| [qt_dialogs.py](live_debug/qt_dialogs.py) | 3314 | `TargetPopover`（含 `#26` 多探针下拉选择/序列号地址、`扫描` 自动识别探针、`mock_chk` 双向同步、`adaptive_chk` 超限极速自适应开关，以及 `.livedebug` 工程档案、最近工程与 ELF 热重载）、`SymbolPaletteDialog`、`HistoryDialog`、`SettingsDialog`、`CurveFitDialog`、`IntervalSpectrumDialog`、`FaultDiagnosisDialog`、`UpdateDialog` |
 | [qt_theme.py](live_debug/qt_theme.py) | 2255 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、全链路 `_FROST_EPOCH`/同窗零递归安全 `_fast_copy_canvas_backdrop`（直接合成非画布子窗及侧栏而不触发 `grab()`）、自动换行防裁切 `show_message_box`、`make_pause_icon`/`make_play_icon`/`make_step_icon`、LRU 底图缓存与 `paint_cached_canvas_frame`、`weakref` 生命周期安全事件过滤 |
 | [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
 | [app.py](live_debug/app.py) | 76 | `LiveDebugApp` 兼容导出与 `main()` 入口封装 |
@@ -152,7 +152,8 @@
 16. `62a3c98`：完成 **`#26` 多探针扩展（`CMSIS-DAP` / `ST-Link` / `probe-rs` / `OpenOCD` / `pyOCD` / `GDB Server`）**，新增 [probes.py](live_debug/probes.py) 与 `TargetPopover` 探针切换/自动扫描界面，并通过本地真实 TCP OpenOCD/GDB 服务集成验证全链路 Attach 采样、Reset 与 HardFault 诊断
 17. `e9bf55e`：修复长期运行 OpenOCD / GDB 子进程因 `stdout` 管道 64 KB 写满触发内核 `pipe_write` 阻塞卡死与 Tcl/GDB 超时脏流级联阻塞问题；同步限制日志块上限 (`1500`)、`250 Hz` 定时器与时间片排空防高刷 UI 假死，并修复错误弹窗换行裁切
 18. `9b83458`：优化高频 SWD 轮询与修复跨探针持续「跳拍」——修正 `_poll_loop` 未按 `skip_inc` 推进 `next_t` 引发的 `1+2+3+4` 级联虚增计数，改用 `advance_poll_pacing` 重锚定与 OS 唤醒抖动容错；新增 OpenOCD Jim Tcl 编译过程缓存 `proc _ld_p` 降包耗时；新增「超限自动按探针极速采样」配置 (`adaptive_poll_pace`) 与状态栏实测/目标频率悬停诊断提示
-19. 本轮提交：修复 `adaptive` 模式在 GUI/OS 瞬间抖动后丢弃相位导致 1000 Hz 实测掉至 ~677 Hz 的问题，改为保留 1 周期追赶窗口；采集期间降低 Python GIL 切换间隔至 `0.5 ms`、`_drain_timer` 调整为 `8 ms` (`125 Hz`) 并跳过 `< 120 us` 易触发 USB/OS 抖动的微睡眠；同步隔离 `test_multiprobes.py` OpenOCD 失败测试避免接触本机在连硬件探针
+19. `3c99cc6`：修复 `adaptive` 模式在 GUI/OS 瞬间抖动后丢弃相位导致 1000 Hz 实测掉至 ~677 Hz 的问题，改为保留 1 周期追赶窗口；采集期间降低 Python GIL 切换间隔至 `0.5 ms`、`_drain_timer` 调整为 `8 ms` (`125 Hz`) 并跳过 `< 120 us` 易触发 USB/OS 抖动的微睡眠；同步隔离 `test_multiprobes.py` OpenOCD 失败测试避免接触本机在连硬件探针
+20. 本轮提交：将波形 `gate_w` 屏幕重绘上限封顶至 `125 FPS` (`>= 8 ms`)，防止用户误设 `wave_hz = 1000` 触发 333 次/秒 OpenGL FBO 读回占用 ~77% CPU 抢占 SWD 轮询，并在设置及波形参数框补充显示帧率与真实采样率分离说明
 
 ---
 
@@ -237,7 +238,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **115 项** 自动化测试通过（`Ran 115 tests in 91.830s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
+- 最近一次实测已确认全部 **115 项** 自动化测试通过（`Ran 115 tests in 97.502s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实硬件端到端联调**：J-Link（`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径）、ST-Link / CMSIS-DAP / OpenOCD / probe-rs（多探针真机 Attach 实时采样、`halt_core()` / `resume_core()` / `reset_core()` / `read_fault_context()`）、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。

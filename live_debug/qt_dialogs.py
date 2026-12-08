@@ -1232,6 +1232,7 @@ class SettingsDialog(QDialog):
         self.whz_spin.setSingleStep(10)
         self.whz_spin.setSuffix(" Hz")
         self.whz_spin.setMinimumWidth(140)
+        self.whz_spin.setToolTip("仅控制屏幕波形重绘帧率（建议 60~120 Hz，内置 125 FPS 上限以免抢占采集）；不限制真实采样率")
         self.whz_spin.setValue(int(cfg.get("default_wave_hz", 200)))
         f2.addRow("波形刷新上限", self.whz_spin)
 
