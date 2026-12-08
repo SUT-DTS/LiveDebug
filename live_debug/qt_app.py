@@ -3418,13 +3418,32 @@ class LiveDebugMainWindow(QWidget):
         def _paused_or_epoch_changed() -> bool:
             return self._paused or seen_pause_epoch != self._pause_epoch
 
+        pending_frames: list[tuple] = []
+        pending_skips = 0
+        pending_mode = ""
+        pending_t0 = 0.0
+
+        def _flush_pending() -> None:
+            nonlocal pending_frames, pending_skips, pending_mode, pending_t0
+            if not pending_frames:
+                return
+            while self._queue.qsize() > 4000 and not _should_stop() and not _paused_or_epoch_changed():
+                time.sleep(0.005)
+            if not _should_stop():
+                self._queue.put(("batch", run_id, pending_frames, pending_mode, pending_skips))
+            pending_frames = []
+            pending_skips = 0
+            pending_t0 = 0.0
+
         try:
             while not _should_stop():
                 period = max(0.0001, float(self._poll_val) / 1000.0)
                 if abs(period - last_period) > 1e-9:
+                    _flush_pending()
                     last_period = period
                     pacer.reset()
                 if _paused_or_epoch_changed():
+                    _flush_pending()
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
                     hss_key = None
@@ -3457,6 +3476,7 @@ class LiveDebugMainWindow(QWidget):
                         cached_key = cur_key
 
                 if not regions and not dynamic_vars:
+                    _flush_pending()
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
                         hss_key = None
@@ -3630,6 +3650,7 @@ class LiveDebugMainWindow(QWidget):
                 if _should_stop() or _paused_or_epoch_changed():
                     continue
                 if regions and all(not b for b in blobs):
+                    _flush_pending()
                     t_after = time.monotonic()
                     swd_err_streak += 1
                     pacer.reset()
@@ -3674,18 +3695,27 @@ class LiveDebugMainWindow(QWidget):
                 else:
                     ptag = getattr(self.backend, "probe_tag", "SWD")
                     mode_tag = f"{ptag} · SWD×{n_blocks}" + ("*" if dynamic_vars else "")
-                # Backpressure guard: prevent unbounded queue growth if GUI stalls briefly
-                while self._queue.qsize() > 4000 and not _should_stop() and not _paused_or_epoch_changed():
-                    time.sleep(0.005)
-                if not _should_stop():
-                    self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
                 req_sleep = pacer.compute_sleep_s(sleep_until, time.monotonic(), period)
+                if not pending_frames:
+                    pending_t0 = t_after
+                pending_frames.append((t_s, snaps, c_snaps))
+                pending_skips += skip_inc
+                pending_mode = mode_tag
+                batch_cap = 4 if (not is_mock and period <= 0.001) else 1
+                if (
+                    len(pending_frames) >= batch_cap
+                    or (t_after - pending_t0) >= 0.002
+                    or req_sleep > 0.0
+                ):
+                    _flush_pending()
+
                 if req_sleep > 0.0:
                     t_slp0 = time.monotonic()
                     time.sleep(req_sleep)
                     pacer.record_sleep(req_sleep, time.monotonic() - t_slp0, period)
         finally:
+            _flush_pending()
             if prev_switch_interval is not None:
                 try:
                     sys.setswitchinterval(prev_switch_interval)

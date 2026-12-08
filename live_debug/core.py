@@ -492,11 +492,10 @@ class PollPacer:
         return (skip_inc, sleep_until)
 
     def compute_sleep_s(self, sleep_until: float, now: float, period: float) -> float:
-        p = max(1e-4, float(period))
         raw_delay = sleep_until - now
         adj_delay = raw_delay - self.sleep_bias
-        min_sleep = min(0.00022, p * 0.45)
-        return adj_delay if adj_delay >= min_sleep else 0.0
+        # Avoid < 0.85 ms kernel sleeps so desktop OS slack & 1 ms USB SOF frames do not stall fast polls
+        return adj_delay if adj_delay >= 0.00085 else 0.0
 
     def record_sleep(self, requested_s: float, actual_s: float, period: float) -> None:
         p = max(1e-4, float(period))

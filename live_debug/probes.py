@@ -830,19 +830,29 @@ class OpenOCDTclClient:
             s = self._sock
             if s is None:
                 raise ConnectionError("OpenOCD Tcl RPC 未连接")
-            payload = script.encode("utf-8") + self._SUB
+            sub = self._SUB
+            rx = self._rx_buf
+            payload = script.encode("utf-8") + sub
             try:
                 s.sendall(payload)
+                if not rx:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise ConnectionError("OpenOCD 关闭了 Tcl 连接")
+                    idx = chunk.find(sub)
+                    if idx == len(chunk) - 1:
+                        return chunk[:-1].decode("utf-8", errors="replace")
+                    rx.extend(chunk)
                 while True:
-                    idx = self._rx_buf.find(self._SUB)
+                    idx = rx.find(sub)
                     if idx >= 0:
-                        raw = bytes(self._rx_buf[:idx])
-                        del self._rx_buf[: idx + 1]
+                        raw = bytes(rx[:idx])
+                        del rx[: idx + 1]
                         return raw.decode("utf-8", errors="replace")
                     chunk = s.recv(65536)
                     if not chunk:
                         raise ConnectionError("OpenOCD 关闭了 Tcl 连接")
-                    self._rx_buf.extend(chunk)
+                    rx.extend(chunk)
             except Exception:
                 # Close dirty TCP stream immediately on timeout/error so future commands never desync
                 self.close()
@@ -899,15 +909,24 @@ def _parse_openocd_md_output(text: str, width_bits: int) -> bytes:
     return bytes(v & 0xFF for v in vals)
 
 
+_PACK_U32 = struct.Struct("<I").pack
+_PACK_U16 = struct.Struct("<H").pack
+
+
 def _parse_openocd_read_memory_list(text: str, width_bits: int) -> bytes:
     """Parse Tcl token list returned by OpenOCD ``read_memory <addr> <width> <count>``."""
-    tokens = text.strip().split()
-    vals = [int(t, 0) for t in tokens if t]
+    tokens = text.split()
+    if not tokens:
+        return b""
     if width_bits == 32:
-        return b"".join(struct.pack("<I", v & 0xFFFFFFFF) for v in vals)
+        if len(tokens) == 1:
+            return _PACK_U32(int(tokens[0], 0) & 0xFFFFFFFF)
+        return struct.pack(f"<{len(tokens)}I", *(int(t, 0) & 0xFFFFFFFF for t in tokens))
     if width_bits == 16:
-        return b"".join(struct.pack("<H", v & 0xFFFF) for v in vals)
-    return bytes(v & 0xFF for v in vals)
+        if len(tokens) == 1:
+            return _PACK_U16(int(tokens[0], 0) & 0xFFFF)
+        return struct.pack(f"<{len(tokens)}H", *(int(t, 0) & 0xFFFF for t in tokens))
+    return bytes(int(t, 0) & 0xFF for t in tokens)
 
 
 def _parse_batched_read_chunks(
@@ -919,7 +938,9 @@ def _parse_batched_read_chunks(
         return None
     out: dict[int, bytes] = {}
     for (r, _a0, _nw, off), ch in zip(spans, chunks):
-        raw = _parse_openocd_read_memory_list(ch.replace(",", " "), 32)
+        if "," in ch:
+            ch = ch.replace(",", " ")
+        raw = _parse_openocd_read_memory_list(ch, 32)
         out[id(r)] = raw[off : off + int(r.size)]
     return out
 
