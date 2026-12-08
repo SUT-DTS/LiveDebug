@@ -432,12 +432,76 @@ class TestInstallWizard(unittest.TestCase):
 
     def test_windows_installer_assets_encoding(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        ps1 = (root / "installer" / "Install-LiveDebug.ps1").read_bytes()
+        ps1_bytes = (root / "installer" / "Install-LiveDebug.ps1").read_bytes()
         iss = (root / "packaging" / "windows_installer.iss").read_bytes()
-        self.assertTrue(ps1.startswith(b"\xef\xbb\xbf"), "Install-LiveDebug.ps1 requires UTF-8 BOM for PS 5.1")
+        self.assertTrue(ps1_bytes.startswith(b"\xef\xbb\xbf"), "Install-LiveDebug.ps1 requires UTF-8 BOM for PS 5.1")
         self.assertTrue(iss.startswith(b"\xef\xbb\xbf"), "windows_installer.iss requires UTF-8 BOM")
         self.assertTrue((root / "Install-LiveDebug.bat").is_file())
         self.assertTrue((root / "packaging" / "release-windows.yml.example").is_file())
+
+        ps1_text = ps1_bytes.decode("utf-8-sig")
+        self.assertIn("Invoke-LoggedProcess", ps1_text)
+        self.assertIn("LiveDebugProcCapture", ps1_text)
+        self.assertIn("pypi.tuna.tsinghua.edu.cn/simple", ps1_text)
+        self.assertIn("$chkMirror.Checked = $true", ps1_text)
+        self.assertIn("sys.maxsize > 2**32", ps1_text)
+
+    def test_pyproject_uses_pep639_license_metadata(self) -> None:
+        import tomllib
+
+        root = Path(__file__).resolve().parent.parent
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["license"], "MIT")
+        self.assertEqual(data["project"]["license-files"], ["LICENSE"])
+        reqs = data["build-system"]["requires"]
+        self.assertTrue(any(r.startswith("setuptools>=77") for r in reqs))
+        self.assertTrue(any(r.startswith("packaging>=24.2") for r in reqs))
+
+    def test_install_wizard_mirror_fallback_and_streaming(self) -> None:
+        import install_wizard
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "App"
+            calls: list[list[str]] = []
+            logs: list[str] = []
+
+            def _fake_run_step(cmd, cwd, log_cb, **_kw):
+                calls.append(list(cmd))
+                if "-i" in cmd and "tsinghua" in " ".join(cmd):
+                    raise RuntimeError("mirror timeout")
+
+            fake_venv_py = target / ".venv" / ("Scripts" if os.name == "nt" else "bin") / (
+                "python.exe" if os.name == "nt" else "python3"
+            )
+            with patch("install_wizard._run_step", side_effect=_fake_run_step), patch(
+                "install_wizard._pip_needs_upgrade", return_value=False
+            ), patch("install_wizard._venv_python", return_value=fake_venv_py):
+                res = install_wizard.install_to_directory(
+                    target,
+                    use_venv=True,
+                    install_jlink=True,
+                    create_desktop=False,
+                    create_start_menu=False,
+                    use_mirror=True,
+                    log_cb=logs.append,
+                )
+            self.assertTrue(res.success, msg=res.error)
+            pip_calls = [c for c in calls if "pip" in c]
+            self.assertEqual(len(pip_calls), 2)
+            self.assertIn(install_wizard.TSINGHUA_PYPI_URL, pip_calls[0])
+            self.assertNotIn(install_wizard.TSINGHUA_PYPI_URL, pip_calls[1])
+            self.assertTrue(any("回退官方 PyPI 源" in ln for ln in logs))
+
+        with tempfile.TemporaryDirectory() as td:
+            streamed: list[str] = []
+            install_wizard._run_step(
+                [sys.executable, "-c", "print('line-one'); print('line-two')"],
+                Path(td),
+                streamed.append,
+            )
+            self.assertTrue(any("line-one" in ln for ln in streamed))
+            self.assertTrue(any("line-two" in ln for ln in streamed))
 
 
 if __name__ == "__main__":

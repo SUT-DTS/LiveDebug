@@ -101,7 +101,7 @@
 > **真机连接必备驱动**：连接 J-Link 硬件前，请先安装 Windows (64-bit / x64) 版 [SEGGER J-Link Software Pack](https://www.segger.com/downloads/jlink/)。仅安装 Python 包不包含 SEGGER 原生 `JLink_x64.dll`；若安装到自定义盘符（如 `D:\SEGGER`）或仅装有 STM32CubeIDE，程序会自动搜索注册表、`PATH`、各盘符 `SEGGER` 与 STM32CubeIDE 插件目录，也支持通过环境变量 `JLINK_LIB_PATH` 手动指定 `JLink_x64.dll`。
 
 ##### 方式 A：Windows 图形安装向导（推荐，免预装 Git / Python，可选安装位置）
-像传统安装包一样**通过图形窗口浏览选择安装目录（默认 `D:\LiveDebug` 或 `%LOCALAPPDATA%\Programs\LiveDebug`）**，勾选桌面/开始菜单快捷方式，自动检测或通过 `winget` 安装 Python 3.12、创建独立 `.venv` 虚拟环境与桌面快捷方式，并附带一键卸载程序 `Uninstall-LiveDebug.bat`：
+像传统安装包一样**通过图形窗口浏览选择安装目录（默认 `D:\LiveDebug` 或 `%LOCALAPPDATA%\Programs\LiveDebug`）**，勾选桌面/开始菜单快捷方式，自动检测 64 位 Python 3.9+（缺少时可通过 `winget` 安装 Python 3.12）、**默认启用国内 PyPI 镜像加速（清华源，失败自动回退官方源）并实时流式展示下载/安装日志**，创建独立 `.venv` 虚拟环境与桌面快捷方式，附带一键卸载程序 `Uninstall-LiveDebug.bat`：
 
 - **方法 1（免下载源码，PowerShell 一行直接启动安装器）**：在普通 PowerShell 中执行：
 
@@ -112,13 +112,13 @@ irm https://raw.githubusercontent.com/SUT-DTS/LiveDebug/main/installer/Install-L
 - **方法 2（已下载压缩包/源码）**：解压仓库后，直接双击根目录的 **`Install-LiveDebug.bat`** 即可启动图形安装向导。
 
 ##### 方式 B：Python 通用图形/命令行安装向导（已装 Python 时适用）
-若本机已安装 Python 3.9+，也可直接运行内置向导选择安装路径：
+若本机已安装 64 位 Python 3.9+，也可直接运行内置向导选择安装路径（图形向导默认勾选国内 PyPI 镜像加速并支持失败自动回退官方源）：
 
 ```powershell
 # 图形窗口选择安装位置并部署：
 python install_wizard.py
 
-# 或通过参数直接静默安装到指定路径：
+# 或通过参数直接静默安装到指定路径（可选 --no-mirror 直连官方 PyPI，或 --index-url 指定镜像）：
 python install_wizard.py --prefix D:\LiveDebug --yes
 ```
 

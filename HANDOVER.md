@@ -1,14 +1,14 @@
 # 交接文档 — LiveDebug（嵌入式实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（`main` 分支基线 **`1ca5c5f`**，已完成 **`#26` 多探针扩展** 及 **CMSIS-DAP / J-Link V9 真机 2000 Hz+ 高频采集全链路调优**）的**当前进度、项目专属规则、完整模块地图、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（`main` 分支，已完成 **`#26` 多探针扩展**、**CMSIS-DAP / J-Link V9 真机 2000 Hz+ 高频采集全链路调优** 及 **Windows 安装向导异步流式日志与国内镜像加速修复**）的**当前进度、项目专属规则、完整模块地图、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
 ## 1. 项目概况与当前位置
 
 - **仓库目录**：`/home/oxide/live_debug_app`（远端：`https://github.com/SUT-DTS/LiveDebug.git`）
-- **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
-- **当前代码基线**：`main` 分支基线 **`1ca5c5f`**（完整覆盖路线图 `#1`–`#7`、`#10`–`#13`、`#15`–`#18`、`#26`，并已通过 `Horco CMSIS-DAP` 与 `SEGGER J-Link V9.70` 实体 `STM32F407IG` 高刷采集真机联调及 119 项自动化测试）
+- **版本与架构**：`v0.2.1`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
+- **当前代码基线**：`main` 分支（完整覆盖路线图 `#1`–`#7`、`#10`–`#13`、`#15`–`#18`、`#26`，并已通过 `Horco CMSIS-DAP` 与 `SEGGER J-Link V9.70` 实体 `STM32F407IG` 高刷采集真机联调及 121 项自动化测试）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -196,6 +196,7 @@
 22. `c813bf6`：进一步优化 2000 Hz 链路瓶颈——将 `PollPacer.compute_sleep_s` 最小休眠门限提高至 `0.85 ms` 以避免在 2000 Hz (`0.5 ms`) USB 突发中误入微休眠打断 `1 ms` USB 流水线；新增 `OpenOCDTclClient.eval_raw` 零拷贝接收快路径与 `_PACK_U32`/`struct.pack` 单次编解码；在 `>= 1000 Hz` 非 Mock 采集中启用 4 帧/`2 ms` 批入队，降 4 倍线程锁唤醒开销
 23. `acbd643`：基于实物 `Horco CMSIS-DAP` + `STM32F407IG`（`UserCtl.livedebug`，`SWD×2 @ 4000 kHz`）在真实 `DISPLAY=:1` X11 环境下的 Profiling 验证与根治——(1) 将 `PollPacer` 追赶欠债窗口由 `10 * p`（5 ms）放宽至 `max(15 ms, min(50 ms, 40 * p))` 并限定 `sleep_bias` 上限 `min(2.0 ms, 0.8 * p)`；(2) `WaveCanvasWidget` 新增 `_explicit_dirty` 并在非显式脏置且局部叠层曝光时直接复用缓存 `_frame_pix`，消除 30 Hz `HUD` 触发的 81–85 FPS 冗余 OpenGL 读回；真机 X11 实测稳跑 `2000/1000 Hz`
 24. `1ca5c5f`：基于实物 `SEGGER J-Link V9.70`（`SN 29734569`、`USB 12 Mbps` + `STM32F407IG`）定位并根治 J-Link 最高被锁死在 `1000 Hz` 的两大原因与界面 GIL 抢占——(1) 修复 `JLinkBackend.connect()` 调用 `pylink.JLink.connect()` 默认 `speed='auto'` 把用户 `4000/8000/12000 kHz` 覆盖重置为 `2000 kHz`（实测 `863–1007 Hz`）的隐藏 Bug，`connect()` / `reset()` 后立即重设并支持连接态 `set_speed()` 热更新，同时缓存 `JLINKARM_ReadMemEx` 原型与复用 ctypes 读缓冲 (`ctypes.string_at`)；(2) `_poll_loop` 在目标频率高于探针 `hss_caps["max_freq"] * 1.05`（V9.70 为 `1000 Hz`）时自动动态旁路 HSS 切换 SWD 块合并轮询（降频回 `<= max_freq` 自动恢复 HSS）；(3) 非 Mock 轮询期将 Python GIL 切换间隔降至 `0.1 ms`，并在 `>= 1000 Hz` 实机采集中将界面限帧收紧至 `31 FPS` 波 / `22 FPS` 3D 释放 GIL；`12000 kHz` 下真机 `DISPLAY=:1` 实测单变量最高达 `4109–4361 Hz`（`2000 Hz` 稳定）、`UserCtl` 双变量全屏/分屏稳达 `1996–2052 Hz`（`skip=1`）
+25. 本次迭代：修复 Windows 安装卡死与 `BuildBackendWarning`——(1) [pyproject.toml](pyproject.toml) 迁移至 PEP 639 `license = "MIT"` / `license-files = ["LICENSE"]` 并声明 `requires = ["setuptools>=77.0.0", "packaging>=24.2"]`，消除 `setuptools>=77` 隔离构建弃用警告及 `packaging<24.2` 缺依赖报错；(2) [Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)（保持 UTF-8 BOM）与 [install_wizard.py](install_wizard.py) 改为子进程异步流式日志（避免 WinForms 主线程冻结、控制台 QuickEdit 误触挂起及全量缓冲无输出），新增默认勾选的清华 PyPI 镜像加速与失败自动回退官方源机制、`pip < 22.0` 按需升级与 64 位 Python 校验
 
 ---
 
@@ -292,7 +293,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **119 项** 自动化测试通过（`Ran 119 tests in 94.956s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗验证，以及两路真实硬件探针高刷采集闭环验证：
+- 最近一次实测已确认全部 **121 项** 自动化测试通过（`Ran 121 tests in 103.497s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑过 26 项关键并发/生命周期集成测试）；另在 `DISPLAY=:1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗验证，以及两路真实硬件探针高刷采集闭环验证：
   - `Horco CMSIS-DAP` + `STM32F407IG`（`UserCtl.livedebug`，`SWD×2 @ 4000 kHz`）：全屏波形与「波形+3D 姿态」双窗联调实测 `2000 Hz` 达 `1999–2000 Hz`（`skip=4..6`）、`1000 Hz` 达 `1000 Hz`（`skip=0..1`）、`10000 Hz` 下飙满探针物理上限 `~2601–2613 Hz`；
   - `SEGGER J-Link V9.70`（`SN 29734569` + `STM32F407IG`，`12000 kHz`）：单变量 `SWD×1` 在 `10000 Hz` 下实测 `4109–4361 Hz`、`2000 Hz` 实测 `1999 Hz`（`skip=3`）、`1000 Hz` 稳跑 `HSS`（`997–1001 Hz`）；`UserCtl` 双变量 `SWD×2` 实测 `2000 Hz` 达 `1996 Hz`（`skip=1`）、`1000 Hz` 达 `999 Hz`（`skip=0`）。
 

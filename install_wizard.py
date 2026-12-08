@@ -15,12 +15,15 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 SOURCE_ROOT = Path(__file__).resolve().parent
 JLINK_URL = "https://www.segger.com/downloads/jlink/"
+TSINGHUA_PYPI_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+TSINGHUA_PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
 
 _COPY_ITEMS = (
     "live_debug",
@@ -118,26 +121,68 @@ def _venv_python(venv_dir: Path, is_win: bool) -> Path:
     return venv_dir / ("Scripts" if is_win else "bin") / ("python.exe" if is_win else "python3")
 
 
-def _run_step(cmd: list[str], cwd: Path, log_cb: Callable[[str], None]) -> None:
+def _run_step(
+    cmd: list[str],
+    cwd: Path,
+    log_cb: Callable[[str], None],
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Run a command with live line-by-line output streaming to ``log_cb``."""
     kw: dict = {}
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.run(
+    proc_env = dict(os.environ)
+    proc_env["PYTHONUNBUFFERED"] = "1"
+    proc_env["PYTHONIOENCODING"] = "utf-8"
+    proc_env["PIP_NO_INPUT"] = "1"
+    if env:
+        proc_env.update(env)
+
+    tail: deque[str] = deque(maxlen=25)
+    with subprocess.Popen(
         cmd,
         cwd=str(cwd),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
+        bufsize=1,
+        env=proc_env,
         **kw,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    ) as proc:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if line.strip():
+                    tail.append(line.strip())
+                    log_cb(f"  {line.strip()}")
+        rc = proc.wait()
+    if rc != 0:
+        detail = "\n".join(tail).strip() or f"exit {rc}"
         raise RuntimeError(f"命令失败 ({' '.join(cmd)}):\n{detail}")
-    if proc.stdout:
-        tail = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][-2:]
-        for ln in tail:
-            log_cb(f"  {ln}")
+
+
+def _pip_needs_upgrade(py_exe: Path) -> bool:
+    """Return True if the environment's pip is older than 22.0 (PEP 660 editable support)."""
+    kw: dict = {}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        res = subprocess.run(
+            [
+                str(py_exe),
+                "-c",
+                "import pip; p=tuple(int(x) for x in pip.__version__.split('.')[:2]); raise SystemExit(0 if p >= (22, 0) else 1)",
+            ],
+            capture_output=True,
+            timeout=15,
+            **kw,
+        )
+        return res.returncode != 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _setup_windows_launchers(
@@ -295,6 +340,15 @@ StartupNotify=true
     return launch_sh, uninst_sh, desktop_path
 
 
+def _pip_mirror_flags(index_url: str) -> list[str]:
+    if not index_url:
+        return []
+    flags = ["-i", index_url]
+    if "tsinghua.edu.cn" in index_url:
+        flags += ["--trusted-host", TSINGHUA_PYPI_HOST]
+    return flags
+
+
 def install_to_directory(
     target_dir: str | Path,
     *,
@@ -303,6 +357,8 @@ def install_to_directory(
     install_jlink: bool = True,
     create_desktop: bool = True,
     create_start_menu: bool = True,
+    use_mirror: bool = True,
+    index_url: str = "",
     python_exe: str | None = None,
     log_cb: Callable[[str], None] = print,
     progress_cb: Callable[[int], None] | None = None,
@@ -319,6 +375,8 @@ def install_to_directory(
     try:
         _prog(10)
         log_cb(f"开始安装到：{dst}")
+        if is_win and sys.maxsize <= 2**32 and use_venv and python_exe is None:
+            log_cb("警告：当前 Python 为 32 位，PySide6 仅支持 64 位 Windows，建议改用 64 位 Python 3.9+。")
         _copy_project_tree(src, dst, log_cb)
         _prog(30)
 
@@ -331,18 +389,59 @@ def install_to_directory(
             active_py = _venv_python(venv_dir, is_win)
             _prog(55)
             extra = ".[jlink]" if install_jlink else "."
-            log_cb(f"正在安装依赖包 ({extra})…")
-            _run_step(
-                [str(active_py), "-m", "pip", "install", "--upgrade", "pip"],
-                dst,
-                log_cb,
-            )
-            _prog(70)
-            _run_step(
-                [str(active_py), "-m", "pip", "install", "-e", extra],
-                dst,
-                log_cb,
-            )
+            resolved_index = index_url.strip() or (TSINGHUA_PYPI_URL if use_mirror else "")
+            if _pip_needs_upgrade(active_py):
+                log_cb("检测到旧版 pip，正在按需升级 pip…")
+                up_cmd = [
+                    str(active_py),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-input",
+                    "--upgrade",
+                    "pip",
+                    *_pip_mirror_flags(resolved_index),
+                ]
+                try:
+                    _run_step(up_cmd, dst, log_cb)
+                except RuntimeError:
+                    if resolved_index and not index_url.strip():
+                        log_cb("镜像升级 pip 失败，回退官方 PyPI 源…")
+                        _run_step(
+                            [str(active_py), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--upgrade", "pip"],
+                            dst,
+                            log_cb,
+                        )
+                    else:
+                        raise
+            _prog(68)
+            base_cmd = [
+                str(active_py),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--timeout",
+                "30",
+                "--retries",
+                "3",
+                "-e",
+                extra,
+            ]
+            if resolved_index:
+                log_cb(f"正在安装依赖包 ({extra})，使用镜像源：{resolved_index}")
+                try:
+                    _run_step([*base_cmd, *_pip_mirror_flags(resolved_index)], dst, log_cb)
+                except RuntimeError:
+                    if index_url.strip():
+                        raise
+                    log_cb("国内镜像安装失败，正在自动回退官方 PyPI 源重试…")
+                    _run_step(base_cmd, dst, log_cb)
+            else:
+                log_cb(f"正在安装依赖包 ({extra})…")
+                _run_step(base_cmd, dst, log_cb)
         _prog(88)
 
         if is_win:
@@ -439,9 +538,12 @@ def _run_qt_wizard() -> int:
     jlink_chk.setChecked(True)
     desk_chk = QCheckBox("创建桌面 / 应用菜单快捷方式")
     desk_chk.setChecked(True)
+    mirror_chk = QCheckBox("使用国内 PyPI 镜像加速（清华源，失败自动回退官方源）")
+    mirror_chk.setChecked(True)
     lay.addWidget(venv_chk)
     lay.addWidget(jlink_chk)
     lay.addWidget(desk_chk)
+    lay.addWidget(mirror_chk)
 
     jl_ok, jl_msg = check_jlink_driver()
     jl_row = QHBoxLayout()
@@ -477,13 +579,13 @@ def _run_qt_wizard() -> int:
     lay.addLayout(btns)
     close_btn.clicked.connect(dlg.reject)
 
-    state: dict = {"logs": [], "pct": 0, "res": None}
+    state: dict = {"logs": deque(), "pct": 0, "res": None}
     poll = QTimer(dlg)
     poll.setInterval(80)
 
     def _flush() -> None:
         while state["logs"]:
-            log_box.appendPlainText(state["logs"].pop(0))
+            log_box.appendPlainText(state["logs"].popleft())
         pbar.setValue(state["pct"])
         res = state["res"]
         if res is not None:
@@ -514,6 +616,7 @@ def _run_qt_wizard() -> int:
         use_v = venv_chk.isChecked()
         use_jl = jlink_chk.isChecked()
         use_desk = desk_chk.isChecked()
+        use_mir = mirror_chk.isChecked()
 
         def _worker() -> None:
             res = install_to_directory(
@@ -522,6 +625,7 @@ def _run_qt_wizard() -> int:
                 install_jlink=use_jl,
                 create_desktop=use_desk,
                 create_start_menu=use_desk,
+                use_mirror=use_mir,
                 log_cb=lambda m: state["logs"].append(m),
                 progress_cb=lambda p: state.__setitem__("pct", p),
             )
@@ -570,10 +674,12 @@ def _run_tk_wizard() -> int:
     venv_var = tk.BooleanVar(value=True)
     jl_var = tk.BooleanVar(value=True)
     desk_var = tk.BooleanVar(value=True)
+    mirror_var = tk.BooleanVar(value=True)
     launch_var = tk.BooleanVar(value=True)
     ttk.Checkbutton(frm, text="创建独立运行环境 (.venv)（推荐）", variable=venv_var).pack(anchor="w")
     ttk.Checkbutton(frm, text="安装真机 J-Link 支持 (pylink-square)", variable=jl_var).pack(anchor="w")
     ttk.Checkbutton(frm, text="创建桌面 / 应用菜单快捷方式", variable=desk_var).pack(anchor="w")
+    ttk.Checkbutton(frm, text="使用国内 PyPI 镜像加速（清华源，失败自动回退官方源）", variable=mirror_var).pack(anchor="w")
 
     _jl_ok, jl_msg = check_jlink_driver()
     ttk.Label(frm, text=jl_msg, wraplength=540).pack(anchor="w", pady=(6, 4))
@@ -593,13 +699,13 @@ def _run_tk_wizard() -> int:
     btn_go = ttk.Button(brow, text="开始安装")
     btn_go.pack(side="right")
 
-    logs: list[str] = []
+    logs: deque[str] = deque()
     state: dict = {"pct": 0, "res": None}
 
     def _poll() -> None:
         while logs:
             txt.configure(state="normal")
-            txt.insert("end", logs.pop(0) + "\n")
+            txt.insert("end", logs.popleft() + "\n")
             txt.see("end")
             txt.configure(state="disabled")
         pvar.set(state["pct"])
@@ -619,7 +725,7 @@ def _run_tk_wizard() -> int:
         btn_close.configure(state="disabled")
         state["res"] = None
         t_dir = path_var.get().strip() or str(default_install_dir())
-        u_v, u_j, u_d = venv_var.get(), jl_var.get(), desk_var.get()
+        u_v, u_j, u_d, u_m = venv_var.get(), jl_var.get(), desk_var.get(), mirror_var.get()
 
         def _work() -> None:
             state["res"] = install_to_directory(
@@ -628,6 +734,7 @@ def _run_tk_wizard() -> int:
                 install_jlink=u_j,
                 create_desktop=u_d,
                 create_start_menu=u_d,
+                use_mirror=u_m,
                 log_cb=logs.append,
                 progress_cb=lambda p: state.__setitem__("pct", p),
             )
@@ -653,6 +760,8 @@ def _run_cli_wizard(args: argparse.Namespace) -> int:
         install_jlink=not args.no_jlink,
         create_desktop=(not args.no_shortcut and not args.no_desktop),
         create_start_menu=(not args.no_shortcut and not args.no_start_menu),
+        use_mirror=not args.no_mirror,
+        index_url=args.index_url,
     )
     if res.success and args.launch:
         _launch_installed(res)
@@ -669,6 +778,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-shortcut", action="store_true", help="不生成桌面与菜单快捷方式")
     parser.add_argument("--no-desktop", action="store_true", help="不生成桌面快捷方式")
     parser.add_argument("--no-start-menu", action="store_true", help="不生成开始菜单快捷方式")
+    parser.add_argument("--no-mirror", action="store_true", help="不使用国内 PyPI 镜像，直连官方 PyPI")
+    parser.add_argument("--index-url", default="", help="指定自定义 pip PyPI 镜像源 URL")
     parser.add_argument("--launch", action="store_true", help="安装完成后立即启动")
     args = parser.parse_args(argv)
 
