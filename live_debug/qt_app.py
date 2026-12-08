@@ -6,6 +6,7 @@ import multiprocessing as mp
 import os
 import queue
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
@@ -2929,7 +2930,8 @@ class LiveDebugMainWindow(QWidget):
             target=self._poll_loop, args=(self._run_id, stop_event), daemon=True
         )
         self._thread.start()
-        self._drain_timer.start(4)
+        # 8 ms (125 Hz) coalesces more frames per drain pass and halves GUI GIL wakeups vs 250 Hz
+        self._drain_timer.start(8)
         self.start_btn.setEnabled(False)
         self.pause_btn.setEnabled(True)
         self._sync_pause_btn()
@@ -3403,6 +3405,13 @@ class LiveDebugMainWindow(QWidget):
         next_deadline = time.monotonic()
         last_period = max(0.0001, float(self._poll_val) / 1000.0)
         pacing_ready = False
+        prev_switch_interval: float | None = None
+        try:
+            prev_switch_interval = sys.getswitchinterval()
+            if prev_switch_interval > 0.0005:
+                sys.setswitchinterval(0.0005)
+        except Exception:  # noqa: BLE001
+            prev_switch_interval = None
 
         def _should_stop() -> bool:
             return (stop_event is not None and stop_event.is_set()) or not self._running
@@ -3676,9 +3685,15 @@ class LiveDebugMainWindow(QWidget):
                     self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
                 delay = sleep_until - time.monotonic()
-                if delay > 0.0:
+                min_sleep = min(0.00012, period * 0.4)
+                if delay >= min_sleep:
                     time.sleep(delay)
         finally:
+            if prev_switch_interval is not None:
+                try:
+                    sys.setswitchinterval(prev_switch_interval)
+                except Exception:  # noqa: BLE001
+                    pass
             if is_jlink and self._run_id == run_id:
                 self.backend.hss_stop()
 

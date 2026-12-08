@@ -852,15 +852,22 @@ class TestOpenOCDAndGdbBackends(unittest.TestCase):
         router.disconnect()
         self.assertFalse(router.connected)
 
-        # Real OpenOCD process failure (if installed) cleans up subprocess cleanly without hanging
+        # Real OpenOCD process failure (if installed) cleans up subprocess cleanly without hanging or touching attached hardware
         from live_debug.probes import find_openocd_installations
 
         if find_openocd_installations():
-            ocd_real = OpenOCDBackend(device="STM32H723VG", interface_kind="cmsis_dap")
-            with self.assertRaises(RuntimeError) as ctx_real:
-                ocd_real.connect(mode="attach")
-            self.assertIn("OpenOCD", str(ctx_real.exception))
-            self.assertIsNone(ocd_real._proc)
+            ocd_real = OpenOCDBackend(
+                device="STM32H723VG",
+                interface_kind="cmsis_dap",
+                probe_target="__NONEXISTENT_TEST_SERIAL_0000__",
+            )
+            try:
+                with self.assertRaises(RuntimeError) as ctx_real:
+                    ocd_real.connect(mode="attach")
+                self.assertIn("OpenOCD", str(ctx_real.exception))
+                self.assertIsNone(ocd_real._proc)
+            finally:
+                ocd_real.disconnect()
 
 
 class TestMultiProbeMainWindowIntegration(unittest.TestCase):

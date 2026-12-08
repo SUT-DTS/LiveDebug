@@ -452,8 +452,9 @@ def advance_poll_pacing(
 
     over = t_after - next_deadline
     if adaptive:
-        if over >= 0.0:
-            return (0, t_after, t_after + p, True)
+        if over > p:
+            # Cap catch-up slack to ~1 period so slow probes run flat-out while transient GUI/OS jitter recovers target Hz
+            return (0, t_after, t_after, True)
         return (0, next_deadline, next_deadline + p, True)
 
     tol = max(0.0005, min(0.0015, p * 0.20))

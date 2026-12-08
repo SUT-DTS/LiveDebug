@@ -297,6 +297,21 @@ class TestSamplingEngine(unittest.TestCase):
         self.assertEqual(skip, 0)
         self.assertGreater(sleep_until, 0.004)
 
+        # Transient 1.4 ms OS/GUI wakeup stall on 1000 Hz adaptive stream recovers phase cleanly
+        deadline = 0.0
+        ready = False
+        t = 0.0
+        for idx in range(20):
+            rtt = 0.00045
+            if idx == 3:
+                t += 0.0014  # simulate GUI/OS wake delay before read #3
+            skip, sleep_until, deadline, ready = advance_poll_pacing(
+                t, t + rtt, period, deadline, ready, is_mock=False, adaptive=True
+            )
+            self.assertEqual(skip, 0)
+            t = max(t + rtt, sleep_until)
+        self.assertLessEqual(t, 0.022)  # ~1000 Hz average preserved (did not drop to ~650 Hz!)
+
         # 4) UI integration: TargetPopover & SettingsDialog persist adaptive_poll_pace & clear skip badge
         _ensure_app()
         old_xdg = os.environ.get("XDG_CONFIG_HOME")
