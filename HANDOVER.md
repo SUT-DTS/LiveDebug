@@ -1,14 +1,14 @@
-# 交接文档 — live-debug（J-Link 实时变量调试与 3D 姿态可视化）
+# 交接文档 — LiveDebug（嵌入式实时变量调试与 3D 姿态可视化）
 
-> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（基准提交 `6d02d14` 及本轮 **`#26` 多探针扩展** 完结，`main` 分支）的**当前进度、完整模块地图、已修改文件、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
+> 本文档面向接手开发或测试的工程师与 AI Agent，记录项目截至最新迭代（`main` 分支基线 **`1ca5c5f`**，已完成 **`#26` 多探针扩展** 及 **CMSIS-DAP / J-Link V9 真机 2000 Hz+ 高频采集全链路调优**）的**当前进度、项目专属规则、完整模块地图、关键技术决策与已知坑位、验证现状，以及下一阶段的剩余待办清单**。
 
 ---
 
 ## 1. 项目概况与当前位置
 
-- **仓库目录**：`/home/oxide/live_debug_app`
+- **仓库目录**：`/home/oxide/live_debug_app`（远端：`https://github.com/SUT-DTS/LiveDebug.git`）
 - **版本与架构**：`v0.2.0`（已从早期的 Tkinter 单窗口原型全面演进为 **PySide6 + NumPy/SciPy + OpenGL** 多窗口桌面级调试工作区，已完整适配 **Linux** 与 **Windows 10/11 64-bit**）
-- **当前代码基线**：`main` 分支基准提交 `2fb598e`（完成 `#17` ELF 热重载与 `.livedebug` 后，本轮进一步完成 **`#15` 全部能力：MCU Reset (`Run`/`Halt`)、ARM Cortex-M HardFault 一键诊断与 ELF/DWARF 源码定位、以及主窗关闭生命周期 GC 竞态修复**，更新文档并推送至 `origin/main`）
+- **当前代码基线**：`main` 分支基线 **`1ca5c5f`**（完整覆盖路线图 `#1`–`#7`、`#10`–`#13`、`#15`–`#18`、`#26`，并已通过 `Horco CMSIS-DAP` 与 `SEGGER J-Link V9.70` 实体 `STM32F407IG` 高刷采集真机联调及 119 项自动化测试）
 - **默认运行与测试环境**：
   - 核心依赖（见 [pyproject.toml](pyproject.toml)）：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`；可选依赖 `[jlink]` 与 `[app]`（PyInstaller 打包）
   - 启动入口：`live_debug.app:main`（`python -m live_debug` 或安装后的 CLI 脚本，详见 [app.py](live_debug/app.py) 与 [pyproject.toml](pyproject.toml)）
@@ -16,11 +16,45 @@
   - 本机验证环境：`/home/oxide/anaconda3/bin/python3`（无头测试需加 `QT_QPA_PLATFORM=offscreen`）
   - 持久化配置版本：`build_initial_config()` 使用 `cfg_version=7`（含主题、采样与 `bg_*` 桌面背景及窗口画布透明度设置）
 
-> **Git 提交规范提醒**：后续仓库提交请统一使用**简体中文 commit message**，并在每次改动验证后及时提交并推送至 `origin/main`。
+---
+
+## 2. 项目专属开发、UI 与硬件规则（接手必守）
+
+> 以下规则汇总自项目所有者在多轮开发迭代中确立的工程规范、UI/交互审美标准与嵌入式硬件底线，后续任何改动均需遵守：
+
+### 2.1 文档联动与版本管理规则
+1. **简体中文提交与及时推送**：所有 Git commit message 必须统一使用**简体中文**精准描述修改内容；每次功能开发或修复并在本地测试验证通过后，及时提交并推送至 `origin/main`。
+2. **推送前联动更新双文档**：
+   - 改动涉及安装方式、系统适配、启动命令或面向用户的说明时，推送前必须同步更新 [README.md](README.md)（保持双语结构完整，暂未适配的系统明确写「暂无」）；
+   - 改动涉及功能实现、模块架构、技术坑位、性能优化或测试基准时，推送前必须同步更新本文档（[HANDOVER.md](HANDOVER.md)）。
+3. **保护本地调试工程目录**：[project/](project) 等本地个人调试工程（如 `UserCtl.livedebug`）切勿误暂存或提交到公共仓库。
+
+### 2.2 UI 视觉、文案与交互铁律
+1. **Material Design 成套主题与低刺激观感**：
+   - 配色严格遵循 Material Design 体系（参考项目主题预设，删除零散单独配色项、统一走成套主题）；
+   - 主背景必须柔和低变化，桌面与浅色模式亮度克制，整体略暗于内容子窗口，绝不抢走波形和 3D 模型的视觉注意力。
+2. **大圆角控件、同主题渐变毛玻璃与二次防重影模糊**：
+   - 按钮及交互组件优先采用大圆角风格，减少生硬直角；
+   - 侧栏、悬浮 HUD 胶囊、设置弹窗、右键面板统一采用**与当前主题色匹配的渐变染色透明毛玻璃**（禁止渐变到纯灰或纯黑）；
+   - 下拉弹窗与二级悬浮菜单需叠加二次背景模糊遮罩，确保不透出底层文字导致重影。
+3. **平滑动效与窗口/变量生命周期隔离**：
+   - 窗口展开、贴靠、折叠、抽屉及弹窗均保持平滑缓动（禁止瞬移或僵硬跳变），同时保障动画与高刷采样不掉帧；
+   - **全新启动与空白新建原则**：默认桌面仅保留核心波形窗，不从上次退出状态继承遗留窗口和旧变量；非预设打开新组件窗口时必须保持纯空白（如纯空白 3D 坐标网格），绝不自动塞入旧内容；
+   - **窗口编号复用与设置确认隔离**：关闭窗口后新开窗口复用最小空闲序号 `1..N`（不无限递增）；设置选项修改须在点击「应用/确定」后再统一持久化与刷新界面；切换 ELF 时自动清理旧工程变量，同 ELF 重载时保留变量与历史。
+4. **界面文案极简、专业化**：
+   - 统一采用精准嵌入式/仪器术语（例如统一称「变量」而非「监视」），删除多余计数数字与冗余提示文案。
+
+### 2.3 嵌入式调试语义与实机测试底线
+1. **真实硬件语义与严格状态机（拒绝“假实现”）**：
+   - **暂停（Pause）**：必须是真正的 MCU 内核级停机（如 `halt` / `restart` 配合时间基准无缝重锚定，或 Mock 时钟冻结），而非仅在上位机停读；
+   - **启停状态机**：**停止**后仅冻结画面与统计、不断开探针连接；**运行**前先清零旧曲线/缓存与时钟基准再重启采集；**断开**时先恢复运行处于停核状态的 MCU，再释放探针并清空画布。
+2. **真机高刷实测与探针释放原则**：
+   - 涉及采样率、掉帧、跳拍、Waveform/3D 并发渲染卡顿或探针通讯的问题，必须结合真实目标板与探针在真实桌面（如 `DISPLAY=:1`）做 Profiling 和实物验证，不可仅以 Mock 通过代替；
+   - 任何自动化/脚本真机验证结束后必须在 `finally` 中调用断开清理并确认无残留 `openocd` / `JLink` 占位进程。
 
 ---
 
-## 2. 功能与优化路线图总进度（对照 30 项规划表）
+## 3. 功能与优化路线图总进度（对照 30 项规划表）
 
 > 对照此前整理的 30 项规划表，目前已彻底完成 **P0 全部 5 项（`#1`–`#5`）**、**P1 中的 `#6`、`#7`（含扩展拟合与频谱分析）、`#10`、`#11`、`#12`、`#13`、`#15`、`#16`、`#17`**、**P2 独占特性 `#18`** 以及 **P3 多探针后端 `#26`**；并在路线图之外额外完成了**多窗口桌面工作区、3D 姿态渲染加速与异步加载、整体帧率深度优化、自定义桌面背景与毛玻璃实时透视同步、完整采集生命周期与全新启动/切换 ELF 隔离、启动自动检查更新、Windows 10/11 全链路适配与图形安装向导**。
 
@@ -72,20 +106,24 @@
    - 新增 [updater.py](live_debug/updater.py) 与 `UpdateDialog`，启动静默检查 `SUT-DTS/LiveDebug` 更新，最新版不弹窗、发现新版支持一键升级/跳过，并兼容旧个人/旧组织地址迁移及 GitHub API 限流降级；
    - Windows 适配注册表/多盘符/PATH/STM32CubeIDE J-Link DLL 搜索、64/32 位位数误配提示、`%APPDATA%` 配置路径、高分屏/`OpenGL` 安全回退与不截断 `show_message_box`；
    - 提供零依赖 PowerShell WinForms 安装器 [installer/Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)、[Install-LiveDebug.bat](Install-LiveDebug.bat)、跨平台 [install_wizard.py](install_wizard.py) 与 Inno Setup 脚本 [packaging/windows_installer.iss](packaging/windows_installer.iss)。
-5. **全新启动隔离、交互修复、毛玻璃实时透视同步与全链路流畅动效**（`4bff7c5`、`c37d651` 及本轮）：
+5. **全新启动隔离、交互修复、毛玻璃实时透视同步与全链路流畅动效**（`4bff7c5`、`c37d651`）：
    - 启动/退出不继承上次遗留窗口与旧变量，切换 ELF 自动清理旧观测并在同工程保留变量；
    - 窗口编号 `1..N` 复用已关闭最小空闲序号；设置修改统一点击「应用/确定」才写入持久化并刷新；
    - `BackdropRefreshWatcher` + `backdrop_sig()` 在移动波浪下动态同步毛玻璃背景，`DialogOpenAnimator` 为全部弹窗增加 `OutCubic` 渐显动效；
    - 修复 HUD 内联改值框左移覆盖变量名/窗口标签及底字透出（[qt_hud.py](live_debug/qt_hud.py) `_inline_edit_rect` + `retainSizeWhenHidden`）；
    - 优化动画期间每帧缓存/FBO/NumPy 渐变重建（[qt_theme.py](live_debug/qt_theme.py) LRU 缓存淘汰、`paint_cached_canvas_frame`、抽屉单次毛玻璃切片复用、单驱动 `QVariantAnimation` 与轻量过渡底图），显著降低掉帧。
+6. **高刷采集节拍稳定性与 DAPLink / J-Link 全链路调优**（`e9bf55e`–`1ca5c5f`）：
+   - OpenOCD 子进程防 `stdout` 管道写满卡死、零拷贝 `eval_raw`、`_ld_p` 6 字节裸过程缓存与 `PollPacer` 闭环追赶/自适应休眠补偿；
+   - 波形局部叠层曝光复用 `_frame_pix` 避免 30 Hz HUD 触发 80+ FPS 冗余 OpenGL 读回；
+   - 修复 `JLinkBackend.connect()` 后 `pylink` 重置时钟至 `2000 kHz` 的隐患，支持超限 HSS 动态旁路切换 SWD 并降低主/采线程 GIL 抢占，实物 `CMSIS-DAP` 与 `J-Link V9` 均达 `2000 Hz` 满频稳采。
 
 ---
 
-## 3. 代码库全貌与近期已修改文件清单
+## 4. 代码库全貌与近期已修改文件清单
 
 目前 `live_debug/` 与 `tests/` 合计 **38,898 行 Python 代码**（核心包 **30,911** 行 + 测试 **7,987** 行）。
 
-### 3.1 核心包模块地图（`live_debug/`）
+### 4.1 核心包模块地图（`live_debug/`）
 
 | 文件 | 行数 | 核心职责与主要类/符号 |
 | :--- | :---: | :--- |
@@ -110,7 +148,7 @@
 | [filedialog_theme.py](live_debug/filedialog_theme.py) | 289 | 历史 Tk 风格化文件对话框（保留兼容；Qt 端统一使用 `ask_open_file` / `ask_save_file`） |
 | [\_\_init\_\_.py](live_debug/__init__.py) / [\_\_main\_\_.py](live_debug/__main__.py) | 19 / 6 | 版本号 `__version__ = "0.2.0"`、内置 `vendor/` 回退路径配置、`python -m live_debug` 入口 |
 
-### 3.2 自动化测试模块（`tests/`）
+### 4.2 自动化测试模块（`tests/`）
 
 | 文件 | 行数 | 覆盖范围 |
 | :--- | :---: | :--- |
@@ -132,7 +170,7 @@
 | [test_ux_fixes.py](tests/test_ux_fixes.py) | 477 | 全新启动、切换 ELF 清理、窗口序号复用、设置点击「应用」隔离与 12 主题切换实时同步、顶边分屏选框零残影、非画布子窗零递归 `grab()` 与最大化窗口壳体无残影、内联改值不重叠及动效快速通道 |
 | [test_qt_app.py](tests/test_qt_app.py) | 2439 | 主窗口全流程 UI 测试：多子图/归一化、桌面工作区、XY/FFT 视图、A/B 标尺、8 模型拟合、区间频谱、自定义桌面背景与停核暂停 |
 
-### 3.3 近期核心 Commit 脉络（从 PySide6 落地至当前）
+### 4.3 近期核心 Commit 脉络（从 PySide6 落地至当前）
 
 1. `9f6512d` / `255a9e1`：PySide6 HUD + 3D 姿态初始版本及 README 文档更新
 2. `2ea6572` / `89e2647`：P0 组合落地（`#1` 合并读、`#2` HSS、`#3` 亚毫秒 Hz、`#4` NumPy 金字塔、`#5` 无损历史导出）
@@ -157,13 +195,13 @@
 21. `d28e83a`：解决设置 `2000 Hz`/`1000 Hz` 反掉速为 `1000 Hz`/`600 Hz` 的问题——新增 `PollPacer` 将跳拍计数时钟与节拍追赶时钟彻底分离（保留 10 周期追赶信用，不再因 `skip_inc` 丢弃相位陷入反复睡眠-失帧循环）并加入 EWMA `sleep_bias` 唤醒过冲自适应抵消；将 `_ld_p` 升级为自包 `catch` 的 6 字节裸调用；`>= 500 Hz` 采集中将波形/3D 界面刷新动态降载至 `~66/31 FPS`，实测 CPU 由 ~80% 降至 ~46%
 22. `c813bf6`：进一步优化 2000 Hz 链路瓶颈——将 `PollPacer.compute_sleep_s` 最小休眠门限提高至 `0.85 ms` 以避免在 2000 Hz (`0.5 ms`) USB 突发中误入微休眠打断 `1 ms` USB 流水线；新增 `OpenOCDTclClient.eval_raw` 零拷贝接收快路径与 `_PACK_U32`/`struct.pack` 单次编解码；在 `>= 1000 Hz` 非 Mock 采集中启用 4 帧/`2 ms` 批入队，降 4 倍线程锁唤醒开销
 23. `acbd643`：基于实物 `Horco CMSIS-DAP` + `STM32F407IG`（`UserCtl.livedebug`，`SWD×2 @ 4000 kHz`）在真实 `DISPLAY=:1` X11 环境下的 Profiling 验证与根治——(1) 将 `PollPacer` 追赶欠债窗口由 `10 * p`（5 ms）放宽至 `max(15 ms, min(50 ms, 40 * p))` 并限定 `sleep_bias` 上限 `min(2.0 ms, 0.8 * p)`；(2) `WaveCanvasWidget` 新增 `_explicit_dirty` 并在非显式脏置且局部叠层曝光时直接复用缓存 `_frame_pix`，消除 30 Hz `HUD` 触发的 81–85 FPS 冗余 OpenGL 读回；真机 X11 实测稳跑 `2000/1000 Hz`
-24. 本轮提交：基于实物 `SEGGER J-Link V9.70`（`SN 29734569`、`USB 12 Mbps` + `STM32F407IG`）定位并根治 J-Link 最高被锁死在 `1000 Hz` 的两大原因与界面 GIL 抢占——(1) 修复 `JLinkBackend.connect()` 调用 `pylink.JLink.connect()` 默认 `speed='auto'` 把用户 `4000/8000/12000 kHz` 覆盖重置为 `2000 kHz`（实测 `863–1007 Hz`）的隐藏 Bug，`connect()` / `reset()` 后立即重设并支持连接态 `set_speed()` 热更新，同时缓存 `JLINKARM_ReadMemEx` 原型与复用 ctypes 读缓冲 (`ctypes.string_at`)；(2) `_poll_loop` 在目标频率高于探针 `hss_caps["max_freq"] * 1.05`（V9.70 为 `1000 Hz`）时自动动态旁路 HSS 切换 SWD 块合并轮询（降频回 `<= max_freq` 自动恢复 HSS）；(3) 非 Mock 轮询期将 Python GIL 切换间隔降至 `0.1 ms`，并在 `>= 1000 Hz` 实机采集中将界面限帧收紧至 `31 FPS` 波 / `22 FPS` 3D 释放 GIL；`12000 kHz` 下真机 `DISPLAY=:1` 实测单变量最高达 `4109–4361 Hz`（`2000 Hz` 稳定）、`UserCtl` 双变量全屏/分屏稳达 `1996–2052 Hz`（`skip=1`）
+24. `1ca5c5f`：基于实物 `SEGGER J-Link V9.70`（`SN 29734569`、`USB 12 Mbps` + `STM32F407IG`）定位并根治 J-Link 最高被锁死在 `1000 Hz` 的两大原因与界面 GIL 抢占——(1) 修复 `JLinkBackend.connect()` 调用 `pylink.JLink.connect()` 默认 `speed='auto'` 把用户 `4000/8000/12000 kHz` 覆盖重置为 `2000 kHz`（实测 `863–1007 Hz`）的隐藏 Bug，`connect()` / `reset()` 后立即重设并支持连接态 `set_speed()` 热更新，同时缓存 `JLINKARM_ReadMemEx` 原型与复用 ctypes 读缓冲 (`ctypes.string_at`)；(2) `_poll_loop` 在目标频率高于探针 `hss_caps["max_freq"] * 1.05`（V9.70 为 `1000 Hz`）时自动动态旁路 HSS 切换 SWD 块合并轮询（降频回 `<= max_freq` 自动恢复 HSS）；(3) 非 Mock 轮询期将 Python GIL 切换间隔降至 `0.1 ms`，并在 `>= 1000 Hz` 实机采集中将界面限帧收紧至 `31 FPS` 波 / `22 FPS` 3D 释放 GIL；`12000 kHz` 下真机 `DISPLAY=:1` 实测单变量最高达 `4109–4361 Hz`（`2000 Hz` 稳定）、`UserCtl` 双变量全屏/分屏稳达 `1996–2052 Hz`（`skip=1`）
 
 ---
 
-## 4. 关键技术决策与已解决的重要坑位
+## 5. 关键技术决策与已解决的重要坑位
 
-### 4.1 渲染、图像与合成体系
+### 5.1 渲染、图像与合成体系
 1. **无条纹背景合成（Band-Free Backdrop）**：
    - 原 `QRadialGradient` 8-bit 渲染在深色暗夜背景上会出现明显同心圆色阶条纹。
    - 改为在 `paint_desktop_backdrop` / `paint_canvas_backdrop` 中采用 **向量化 `float32` 光晕计算 + 交错梯度噪声（Interleaved Gradient Noise, IGN）抖动** 后量化，彻底消除色阶环；
@@ -177,7 +215,7 @@
    - `WatchItem` 存储分层为 **高精度最近环形缓冲 + 历史归档段 + 多级 Min/Max 金字塔**，绘图与 A/B 截取均为 `O(log N)`；
    - 3D 网格通过多进程预处理与 `.npz` 缓存落盘，彻底避免大 3MF/STL 解析阻塞主 UI 线程。
 
-### 4.2 Qt / PySide6 / Shiboken 坑位记录（后续修改务必注意）
+### 5.2 Qt / PySide6 / Shiboken 坑位记录（后续修改务必注意）
 1. **`QMenu.addAction` Lambda 默认参数陷阱（`dff3474`）**：
    - Qt 的 `QAction.triggered(bool checked = False)` 会向 Python lambda 传入第 1 个位置参数 `bool`。
    - **规范**：所有菜单动作 lambda 若需绑定循环变量或默认参数，必须显式保留首位布尔占位（如 `lambda _chk=False, key=k: ...`），否则 `checked` 会覆盖第一个默认参数导致点击毫无反应（此前高斯拟合菜单无响应即由此引发）。
@@ -192,14 +230,14 @@
    - 顶层 `LiveDebugMainWindow` 必须启用 `Qt.WA_DeleteOnClose` 并在 `closeEvent()` 中停表、关闭附属弹窗与菜单、终止后台线程；否则带有循环引用的未删主窗可能在后续窗口/测试开启 `_poll_loop` 后台线程触发 Python 周期性 GC 时，从非 GUI 线程调用 C++ `~QWidget()`，与主线程 Qt `PolishRequest`/事件分发竞态诱发 `SIGSEGV`。
    - 所有依赖 Qt 控件存活的延迟 `QTimer.singleShot`（例如状态/按钮恢复、异步 `update()`/`reposition()`）必须传入 `QObject` 接收者上下文或使用 `weakref` / 父子 `QTimer`，且事件过滤器（`_ComboGlassFilter`、`BackdropRefreshWatcher`、`DialogOpenAnimator`）统一使用 `weakref`，防止 `WA_DeleteOnClose` 提前析构后触发 `Internal C++ object already deleted` 或 `destroyed` lambda 循环引用。
 
-### 4.3 数学拟合与频谱分析精度
+### 5.3 数学拟合与频谱分析精度
 1. **A/B 区间 8 模型时间函数拟合（`core.py` `fit_interval_curve`）**：
    - 统一以相对区间起点时间 `Δt = t - t_A` 建模，支持 `linear`、`poly`、`sine`、`damped_sine`、`exp`、`log`、`power`、`gaussian` 共 8 类模型；
    - 针对 `sine` / `damped_sine` / `gaussian` / `exp` / `power` 等对初值敏感的非线性模型，引入**基于线性最小二乘或 FFT 主频的多种子预条件初始化 + 有界 `scipy.optimize.curve_fit`**，并在 `CurveFitDialog` 中做了参数调节防抖自动拟合。
 2. **A/B 区间频谱分析（`qt_dialogs.py` `IntervalSpectrumDialog`）**：
    - 严格切片 `[t_a, t_b]` 区间内真实采样时间与数值执行去直流、加窗与高零填充 FFT，仅针对当下选中窗口片段识别显著频率峰值，不混入区间外历史波形。
 
-### 4.4 采集生命周期与 MCU 内核级暂停语义（`0e5b941`）
+### 5.4 采集生命周期与 MCU 内核级暂停语义（`0e5b941`）
 - **停止（`■ 停止`）**：停止采集循环并冻结当前画面与统计数据，**保持探针/Mock 连接不断开**，方便随时查看历史或准备下一次重测。
 - **运行（`▶ 运行`）**：运行前先清零各视图旧曲线/历史缓存与时钟基准，再立即开始全新一轮采集。
 - **断开（`断开`）**：若 MCU 当前处于 Halt 停核状态则先自动恢复运行（`resume_core()`），随后关闭探针连接并清空绘图界面。
@@ -208,7 +246,7 @@
   - `MockBackend` 冻结内部仿真时钟；
   - 恢复采集时，以 `_t0 = now - _last_sample_t` 重新锚定时间基准，使得时间轴在暂停期间**零断层、零跳变**无缝衔接。
 
-### 4.5 指针追踪、位域 RMW、Q-format 缩放与动效坑位
+### 5.5 指针追踪、位域 RMW、Q-format 缩放与动效坑位
 1. **多级指针防环与动态地址安全**：
    - `elfsyms._parse_type` 采用 `(cu.cu_offset, die.offset)` 预注册环保护，使 `struct Node *next;` 自引用结构体零死循环；
    - 运行期 `_poll_dynamic_vars` 先从本帧静态变量读取结果预填充 `ptr_cache`，再通过 `is_valid_pointer_addr` 过滤 `NULL` 及外设 MMIO 地址（`>= 0x40000000`），仅合并有效目标 RAM 读块；指针为 `NULL` 时不向 `_y_buf` 写入假 `0.0` 或 `NaN`，避免污染极值与 FFT；存在动态指针监视时自动暂停 HSS 并回退 SWD，全部移除后自动恢复 HSS。
@@ -233,9 +271,21 @@
      - `WorkspaceSubWindow` 外壳 (`QFrame#workspaceSubWin`) 包含透明标题栏与外圈握持边距，**绝不能在 `snap_zone="full"` 时设置 `Qt.WA_OpaquePaintEvent = True`**（保持 `False` 并将不透明优化限定在 `WorkspaceStage` 与实际全画满 `paintEvent` 的子画布控件内），否则覆盖其上的 `_TopSnapBar`、`_SnapPreviewOverlay` 或浮动子窗移走/隐藏时 Qt 不会擦除标题栏/边距像素，会直接在最大化子窗上残留鬼影或出现 `win.grab()` 随机花屏；同时 `detach_from_snap()` 须立即调用 `_restack_overlays()` 唤醒下方被遮挡窗口的 `updatesEnabled`。
      - 同一顶层窗体内部件的 `paint_frosted_glass()`（如 `HudWatchOverlay`）**严禁**调用 `backdrop.grab()`（否则会触发 `QWidget::repaint: Recursive repaint detected`）；`_fast_copy_canvas_backdrop()` 对无 `.canvas` 的子窗（`SvdPeripheralView`/`MemoryHexView`）及展开抽屉统一按主题底色块合成模糊底图，完全消除同窗 `grab()` 回退，且 `Qt.WA_OpaquePaintEvent` 必须在 `__init__`/`apply_theme()` 中设置而不得在 `paintEvent()` 内修改。
 
+### 5.6 高频采样节拍、多探针通讯与并发渲染坑位（`9b83458`–`1ca5c5f`）
+1. **双时钟节拍与 USB 最小休眠门限（[core.py](live_debug/core.py) `PollPacer`）**：
+   - 跳拍计数时钟 `_stat_dl` 与节拍追赶时钟 `_pace_dl` 必须保持分离；`max_debt = max(0.015, min(0.050, 40 * p))` 可跨过 X11/OpenGL 偶发 `> 5 ms` 卡顿而不清空追赶相位；
+   - `compute_sleep_s` 保持 `0.85 ms` 最小休眠门限，避免在 `2000 Hz`（`0.5 ms`）轮询中触发操作系统短休眠并打断 `1 ms` USB 流水线；`record_sleep` 对超过 `min(2.0 ms, 0.8 * p)` 的极值做限幅避免污染 `sleep_bias`。
+2. **`JLinkBackend` 时钟重置与 HSS 上限旁路（[backend.py](live_debug/backend.py) / [qt_app.py](live_debug/qt_app.py)）**：
+   - `pylink.JLink.connect()` 缺省 `speed='auto'` 会把此前设定的 `speed_khz` 覆盖重置回 `2000 kHz`，因此**必须在 `connect()` 与 `reset()` 之后重新调用 `_apply_speed_unlocked()`**；
+   - 对类似 J-Link V9.70（`hss_caps["max_freq"] == 1000`）的低频 HSS 探针，当 `target_hz > max_freq * 1.05` 时不可启用 HSS，须动态停用 HSS 切换直接 SWD 块合并轮询（调回低频可自动恢复 HSS）；
+   - `_ensure_read_protos_and_buf` 设置 `argtypes`/`restype` 时需保留 `AttributeError`/`TypeError` 异常保护，兼容单元测试里的 `ctypes.CDLL` Python 子类桩对象。
+3. **OpenGL 读回与 Python GIL 并发限流（[qt_wave.py](live_debug/qt_wave.py) / [qt_app.py](live_debug/qt_app.py)）**：
+   - `WaveCanvasWidget.paintEvent` 通过 `_explicit_dirty` 与 `_event.rect() != self.rect()` 区分同级 HUD 局部曝光与完整 `grab()` / 显式 `update()`，既防止 `30 Hz` HUD 刷出 `80+ FPS` 冗余 OpenGL 读回，又不破坏离屏属性修改后的 `canvas.grab()` 单测；
+   - 高频非 Mock 轮询期间 `_poll_loop` 将 `sys.setswitchinterval(0.0001)` 放行多线程并发并在退出时恢复原值；`_drain_queue` 在 `>= 1000 Hz` 实机采集中将波形/3D 上限收紧至约 `31 FPS` / `22 FPS` 释放主线程 GIL。
+
 ---
 
-## 5. 当前验证状态
+## 6. 当前验证状态
 
 自动化全量测试命令：
 
@@ -252,7 +302,7 @@ QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover
 
 ---
 
-## 6. 剩余待办事项（按推荐优先级排序）
+## 7. 剩余待办事项（按推荐优先级排序）
 
 ### 近期最高优先级（紧接当前进度）
 1. **其余真实探针与内核/外设真机写入回归验证**：验证 ST-Link / probe-rs 高刷采集，以及 J-Link/OpenOCD 的 `#11`–`#13`、`#15`（Halt / Resume / Reset / HardFault 现场读取）和 `#16` SVD 外设寄存器安全读写稳定性。
