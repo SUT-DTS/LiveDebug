@@ -67,6 +67,7 @@ from .core import (
     LIGHT_THEME,
     PALETTE,
     WatchItem,
+    advance_poll_pacing,
     build_initial_config,
     export_watch_csv,
     import_watch_csv,
@@ -919,6 +920,9 @@ class LiveDebugMainWindow(QWidget):
             self._settings_dlg.sync_theme()
         if self._fault_dlg is not None and self._fault_dlg.isVisible():
             self._fault_dlg.sync_theme()
+        if self.cfg.get("adaptive_poll_pace", False):
+            self._skip_count = 0
+            self._skip_warned = False
         self._update_status_bar()
         self._refresh_log_btn()
         self._sync_tm_theme()
@@ -986,6 +990,7 @@ class LiveDebugMainWindow(QWidget):
                 "probe": self.probe_type,
                 "probe_target": self.probe_target,
                 "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
+                "adaptive_poll_pace": bool(self.cfg.get("adaptive_poll_pace", False)),
             },
             on_apply=self._apply_target_state,
             last_dir=self._last_dir,
@@ -1102,8 +1107,20 @@ class LiveDebugMainWindow(QWidget):
         self.probe_target = new_pt
         self.mock_mode = new_mock
         self._poll_val = self.poll_ms
+        cfg_dirty = False
         if "auto_reload_elf" in st:
             self.cfg["auto_reload_elf"] = bool(st["auto_reload_elf"])
+            cfg_dirty = True
+        if "adaptive_poll_pace" in st:
+            ap = bool(st["adaptive_poll_pace"])
+            if ap != bool(self.cfg.get("adaptive_poll_pace", False)):
+                self.cfg["adaptive_poll_pace"] = ap
+                cfg_dirty = True
+                if ap:
+                    self._skip_count = 0
+                    self._skip_warned = False
+                    self._update_status_bar()
+        if cfg_dirty:
             save_config(self.cfg)
         self._record_elf_stat()
         self._refresh_target_pill()
@@ -1187,8 +1204,10 @@ class LiveDebugMainWindow(QWidget):
                 "probe": self.probe_type,
                 "probe_target": self.probe_target,
                 "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
+                "adaptive_poll_pace": bool(self.cfg.get("adaptive_poll_pace", False)),
             }
         tgt.setdefault("auto_reload_elf", bool(self.cfg.get("auto_reload_elf", True)))
+        tgt.setdefault("adaptive_poll_pace", bool(self.cfg.get("adaptive_poll_pace", False)))
         tgt["probe"] = normalize_probe_id(tgt.get("probe", ""), mock=bool(tgt.get("mock", False)))
         tgt["mock"] = (tgt["probe"] == "mock")
         tgt.setdefault("probe_target", self.probe_target)
@@ -1226,6 +1245,7 @@ class LiveDebugMainWindow(QWidget):
                 "archive": bool(self.cfg.get("archive", False)),
                 "wave_hz": int(self.cfg.get("default_wave_hz", 200)),
                 "jlink_hss": bool(self.cfg.get("jlink_hss", True)),
+                "adaptive_poll_pace": bool(self.cfg.get("adaptive_poll_pace", False)),
             },
         }
 
@@ -1323,6 +1343,8 @@ class LiveDebugMainWindow(QWidget):
                 self.cfg["default_wave_hz"] = max(1, min(1000, int(col["wave_hz"])))
             if "jlink_hss" in col:
                 self.cfg["jlink_hss"] = bool(col["jlink_hss"])
+            if "adaptive_poll_pace" in col:
+                self.cfg["adaptive_poll_pace"] = bool(col["adaptive_poll_pace"])
 
         target_st = {
             "elf": str(tgt.get("elf", "")),
@@ -1335,6 +1357,8 @@ class LiveDebugMainWindow(QWidget):
         }
         if "auto_reload_elf" in tgt:
             target_st["auto_reload_elf"] = bool(tgt["auto_reload_elf"])
+        if "adaptive_poll_pace" in tgt:
+            target_st["adaptive_poll_pace"] = bool(tgt["adaptive_poll_pace"])
         self._apply_target_state(target_st, reset_watches=False)
         self._refresh_offline_symbols_for_target(sync_dwarf=True)
         self._pose_var_cache.clear()
@@ -1631,11 +1655,26 @@ class LiveDebugMainWindow(QWidget):
             parts = [f"FPS {self._fps_last}", f"{self._smp_last} Hz"]
             if self._acq_mode:
                 parts.append(self._acq_mode)
-            if self._skip_count > 0:
+            adaptive = bool(self.cfg.get("adaptive_poll_pace", False))
+            if self._skip_count > 0 and not adaptive:
                 parts.append(f"跳拍 {self._skip_count}")
             self.sb_metrics.setText(" · ".join(parts))
+            target_hz = 1000.0 / max(0.1, float(self._poll_val))
+            tip_lines = [
+                f"目标采样: {target_hz:.0f} Hz · 实测: {self._smp_last} Hz",
+                f"采集模式: {self._acq_mode or 'SWD'}",
+            ]
+            if adaptive:
+                tip_lines.append("已开启「超限自动按探针极速采样」（按硬件上限连续采样，不报跳拍）")
+            elif self._skip_count > 0:
+                tip_lines.append(
+                    f"累计跳拍 {self._skip_count}：实际 SWD 单次耗时高于 {1000.0 / target_hz:.2f} ms。"
+                    "\n改善建议：调高 SWD 时钟 / 将观测变量相邻打包 (SWD×1 可启用 J-Link HSS) / 适当降频 / 或开启极速自适应采样"
+                )
+            self.sb_metrics.setToolTip("\n".join(tip_lines))
         else:
             self.sb_metrics.setText("")
+            self.sb_metrics.setToolTip("")
 
     def _on_view_fps(self, kind: str, fps: int) -> None:
         aw = self.stage.active_window()
@@ -3361,7 +3400,8 @@ class LiveDebugMainWindow(QWidget):
         seen_pause_epoch = self._pause_epoch
         is_mock = isinstance(self.backend, MockBackend)
         is_jlink = isinstance(self.backend, JLinkBackend)
-        next_t = time.monotonic()
+        next_deadline = time.monotonic()
+        last_period = max(0.0001, float(self._poll_val) / 1000.0)
         pacing_ready = False
 
         def _should_stop() -> bool:
@@ -3373,6 +3413,9 @@ class LiveDebugMainWindow(QWidget):
         try:
             while not _should_stop():
                 period = max(0.0001, float(self._poll_val) / 1000.0)
+                if abs(period - last_period) > 1e-9:
+                    last_period = period
+                    pacing_ready = False
                 if _paused_or_epoch_changed():
                     if is_jlink and self.backend.hss_active:
                         self.backend.hss_stop()
@@ -3382,7 +3425,7 @@ class LiveDebugMainWindow(QWidget):
                     seen_pause_epoch = self._pause_epoch
                     last_t = max(0.0, float(self._last_sample_t))
                     pacing_ready = False
-                    next_t = time.monotonic() + period
+                    next_deadline = time.monotonic() + period
                     if self._paused:
                         time.sleep(0.02)
                         continue
@@ -3609,9 +3652,15 @@ class LiveDebugMainWindow(QWidget):
                 t_s = max(last_t, ((t_before + t_after) * 0.5) - self._t0)
                 last_t = t_s
 
-                skip_inc = 0
-                if pacing_ready and not is_mock and (t_after - next_t) > period * 0.5:
-                    skip_inc = max(1, int((t_after - next_t) // period))
+                skip_inc, sleep_until, next_deadline, pacing_ready = advance_poll_pacing(
+                    t_before,
+                    t_after,
+                    period,
+                    next_deadline,
+                    pacing_ready,
+                    is_mock=is_mock,
+                    adaptive=bool(self.cfg.get("adaptive_poll_pace", False)),
+                )
                 n_blocks = len(regions) + dyn_rc
                 if is_mock:
                     mode_tag = "Mock"
@@ -3626,15 +3675,8 @@ class LiveDebugMainWindow(QWidget):
                 if not _should_stop():
                     self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
-                if not pacing_ready:
-                    next_t = t_after + period
-                    pacing_ready = True
-                else:
-                    next_t += period
-                delay = next_t - time.monotonic()
-                if delay < -4.0 * period:
-                    next_t = time.monotonic()
-                elif delay > 0.0:
+                delay = sleep_until - time.monotonic()
+                if delay > 0.0:
                     time.sleep(delay)
         finally:
             if is_jlink and self._run_id == run_id:
@@ -3695,14 +3737,6 @@ class LiveDebugMainWindow(QWidget):
         except queue.Empty:
             pass
 
-        if self._skip_count >= 10 and not self._skip_warned:
-            self._skip_warned = True
-            target_hz = 1000.0 / max(0.1, float(self._poll_val))
-            self._log(
-                f"采样跟不上设定频率 ({target_hz:.0f} Hz，累计跳拍 {self._skip_count})：建议调高 SWD 时钟、降低目标频率或减少分散变量",
-                "warn",
-            )
-
         now = time.monotonic()
         if now - self._smp_t0 >= 0.5:
             self._smp_last = int(round(self._smp_n / (now - self._smp_t0)))
@@ -3711,6 +3745,22 @@ class LiveDebugMainWindow(QWidget):
             self._update_status_bar()
         elif mode_changed:
             self._update_status_bar()
+
+        if (
+            self._skip_count >= 10
+            and not self._skip_warned
+            and not self.cfg.get("adaptive_poll_pace", False)
+            and (self._smp_last > 0 or self._skip_count >= 30)
+        ):
+            self._skip_warned = True
+            target_hz = 1000.0 / max(0.1, float(self._poll_val))
+            meas = f"，当前实测 {self._smp_last} Hz" if self._smp_last > 0 else ""
+            mode = self._acq_mode or "SWD"
+            self._log(
+                f"采样跟不上设定频率 (目标 {target_hz:.0f} Hz{meas}，累计跳拍 {self._skip_count}；{mode})："
+                "可调高 SWD 时钟、适当降频、将观测变量相邻打包 (SWD×1)，或在目标配置启用「超限自动按探针极速采样」",
+                "warn",
+            )
 
         if last_by_name is not None:
             for cid, vals, _raw in last_children:

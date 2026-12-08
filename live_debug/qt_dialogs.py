@@ -304,12 +304,20 @@ class TargetPopover(QDialog):
         self.speed_spin.setRange(100, 50000)
         self.speed_spin.setSingleStep(500)
         self.speed_spin.setSuffix(" kHz")
+        self.speed_spin.setToolTip("SWD 时钟频率（线短接稳时调至 8000~12000 kHz 可降低读取耗时、减少跳拍）")
         self.speed_spin.setValue(int(st["speed"]))
         sr_row.addWidget(self.speed_spin, 1)
         form.addRow("SWD 时钟", sr_row)
 
         self.poll_spin, self.freq_spin, rate_row = _make_rate_spins(float(st["poll_ms"]))
         form.addRow("采样周期 / 频率", rate_row)
+
+        self.adaptive_chk = QCheckBox("超限自动按探针极速采样 (关闭硬件上限跳拍告警)")
+        self.adaptive_chk.setToolTip(
+            "启用后，当目标频率高于当前 SWD 硬件与多块读取极限时，将按探针最高速率连续采样而不累计跳拍"
+        )
+        self.adaptive_chk.setChecked(bool(st.get("adaptive_poll_pace", False)))
+        form.addRow("", self.adaptive_chk)
 
         self.mock_chk = QCheckBox("离线模拟 (Mock)")
         self.mock_chk.setChecked(init_probe == "mock")
@@ -329,6 +337,7 @@ class TargetPopover(QDialog):
             self.dev_cb.currentTextChanged,
             self.speed_spin.valueChanged,
             self.poll_spin.valueChanged,
+            self.adaptive_chk.toggled,
             self.mock_chk.toggled,
         ):
             sig.connect(self._mark_manual_edit)
@@ -367,6 +376,7 @@ class TargetPopover(QDialog):
         is_mock = (pid == "mock")
         self.probe_target_edit.setEnabled(not is_mock)
         self.speed_spin.setEnabled(not is_mock)
+        self.adaptive_chk.setEnabled(not is_mock)
         self._sync_elf_reload_btn()
 
     def _on_probe_changed(self, _idx: int) -> None:
@@ -444,6 +454,7 @@ class TargetPopover(QDialog):
             "probe": pid,
             "probe_target": self.probe_target_edit.text().strip(),
             "auto_reload_elf": bool(self.auto_reload_chk.isChecked()),
+            "adaptive_poll_pace": bool(self.adaptive_chk.isChecked()),
         }
 
     def _trigger_open_project(self, proj_path: str | None) -> None:
@@ -549,6 +560,8 @@ class TargetPopover(QDialog):
                 self._syncing_probe = False
             if "auto_reload_elf" in t:
                 self.auto_reload_chk.setChecked(bool(t.get("auto_reload_elf", True)))
+            if "adaptive_poll_pace" in t:
+                self.adaptive_chk.setChecked(bool(t.get("adaptive_poll_pace", False)))
         finally:
             self._loading_preset = False
         self._preset_pending_apply = True
@@ -1203,6 +1216,13 @@ class SettingsDialog(QDialog):
         self.hss_chk.setChecked(bool(cfg.get("jlink_hss", True)))
         f2.addRow("", self.hss_chk)
 
+        self.adaptive_pace_chk = QCheckBox("SWD 超限时自动按探针极速采样 (不报跳拍)")
+        self.adaptive_pace_chk.setToolTip(
+            "当设定频率高于当前探针与多块变量的硬件通信上限时，自动按探针极限频率连续采样，避免持续累加跳拍告警"
+        )
+        self.adaptive_pace_chk.setChecked(bool(cfg.get("adaptive_poll_pace", False)))
+        f2.addRow("", self.adaptive_pace_chk)
+
         self.auto_reload_elf_chk = QCheckBox("监听当前 ELF 变更并自动热重载符号与地址")
         self.auto_reload_elf_chk.setChecked(bool(cfg.get("auto_reload_elf", True)))
         f2.addRow("", self.auto_reload_elf_chk)
@@ -1397,6 +1417,7 @@ class SettingsDialog(QDialog):
         self.swd_spin.setValue(int(cfg.get("default_speed_khz", 4000)))
         self.poll_spin.setValue(float(cfg.get("default_poll_ms", 4.0)))
         self.hss_chk.setChecked(bool(cfg.get("jlink_hss", True)))
+        self.adaptive_pace_chk.setChecked(bool(cfg.get("adaptive_poll_pace", False)))
         self.auto_reload_elf_chk.setChecked(bool(cfg.get("auto_reload_elf", True)))
         self.whz_spin.setValue(int(cfg.get("default_wave_hz", 200)))
         self.hist_spin.setValue(int(cfg.get("hist_seconds", 80)))
@@ -1490,6 +1511,7 @@ class SettingsDialog(QDialog):
         self.cfg["default_speed_khz"] = self.swd_spin.value()
         self.cfg["default_poll_ms"] = float(self.poll_spin.value())
         self.cfg["jlink_hss"] = self.hss_chk.isChecked()
+        self.cfg["adaptive_poll_pace"] = self.adaptive_pace_chk.isChecked()
         self.cfg["auto_reload_elf"] = self.auto_reload_elf_chk.isChecked()
         self.cfg["default_wave_hz"] = self.whz_spin.value()
         self.cfg["hist_seconds"] = float(self.hist_spin.value())

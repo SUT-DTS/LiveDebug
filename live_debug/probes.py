@@ -910,6 +910,20 @@ def _parse_openocd_read_memory_list(text: str, width_bits: int) -> bytes:
     return bytes(v & 0xFF for v in vals)
 
 
+def _parse_batched_read_chunks(
+    spans: list[tuple[ReadRegion, int, int, int]], res_str: str
+) -> dict[int, bytes] | None:
+    """Slice ``|``-separated OpenOCD ``read_memory`` outputs back into exact region bytes."""
+    chunks = res_str.split("|")
+    if len(chunks) != len(spans):
+        return None
+    out: dict[int, bytes] = {}
+    for (r, _a0, _nw, off), ch in zip(spans, chunks):
+        raw = _parse_openocd_read_memory_list(ch.replace(",", " "), 32)
+        out[id(r)] = raw[off : off + int(r.size)]
+    return out
+
+
 class OpenOCDBackend(_CoreDebugMixin):
     """OpenOCD backend supporting managed local startup or attaching to an existing ``tcl_port``."""
 
@@ -938,6 +952,7 @@ class OpenOCDBackend(_CoreDebugMixin):
         self._has_read_memory_top = False
         self._has_write_memory_obj = False
         self._has_get_reg = False
+        self._cached_region_proc_key: tuple | None = None
 
     @property
     def connected(self) -> bool:
@@ -1052,6 +1067,7 @@ class OpenOCDBackend(_CoreDebugMixin):
             cli = OpenOCDTclClient(self._tcl_endpoint[0], self._tcl_endpoint[1], timeout=2.5)
             cli.connect()
             self._tcl = cli
+            self._cached_region_proc_key = None
             return cli
         raise RuntimeError("OpenOCD 未连接")
 
@@ -1169,6 +1185,7 @@ class OpenOCDBackend(_CoreDebugMixin):
         with self._io_lock:
             self._connected = False
             self._tcl_endpoint = None
+            self._cached_region_proc_key = None
             cli = self._tcl
             self._tcl = None
             if cli is not None:
@@ -1256,33 +1273,47 @@ class OpenOCDBackend(_CoreDebugMixin):
                 return {}
             tcl = self._ensure_tcl()
             self._tcl = tcl
-            # Fast single-roundtrip Tcl batch when read_memory is available and all blocks are word-aligned RAM
+            # Fast compiled Jim Tcl proc batching (skips per-tick script parsing & fuses multi-block RTT)
             if (self._has_read_memory_obj and self._target_obj) or self._has_read_memory_top:
                 prefix = f"{self._target_obj} read_memory" if (self._has_read_memory_obj and self._target_obj) else "read_memory"
-                if len(regions) > 1 and all(_is_side_effect_free_mem(r.addr, r.size) for r in regions):
+                if len(regions) >= 1 and all(_is_side_effect_free_mem(r.addr, r.size) for r in regions):
                     spans: list[tuple[ReadRegion, int, int, int]] = []
-                    parts: list[str] = []
-                    for i, r in enumerate(regions):
+                    parts_body: list[str] = []
+                    for r in regions:
                         a0 = int(r.addr) & ~3
                         end0 = (int(r.addr) + int(r.size) + 3) & ~3
                         nw = (end0 - a0) // 4
                         spans.append((r, a0, nw, int(r.addr) - a0))
-                        parts.append(f'lappend _out [join [{prefix} 0x{a0:X} 32 {nw}] ","]')
-                    script = 'set _out [list]; ' + "; ".join(parts) + '; join $_out "|"'
+                        parts_body.append(f"[{prefix} 0x{a0:X} 32 {nw}]")
+                    layout_key = (prefix, tuple((a0, nw) for _, a0, nw, _ in spans))
                     try:
-                        res_str = tcl.eval_checked(script)
-                        chunks = res_str.split("|")
-                        if len(chunks) == len(spans):
-                            out: dict[int, bytes] = {}
-                            for (r, _a0, _nw, off), ch in zip(spans, chunks):
-                                raw = _parse_openocd_read_memory_list(ch.replace(",", " "), 32)
-                                out[id(r)] = raw[off : off + int(r.size)]
-                            return out
+                        if self._cached_region_proc_key != layout_key:
+                            proc_def = f'proc _ld_p {{}} {{return "{"|".join(parts_body)}"}}'
+                            tcl.eval_checked(proc_def)
+                            self._cached_region_proc_key = layout_key
+                        res_str = tcl.eval_checked("_ld_p")
+                        parsed = _parse_batched_read_chunks(spans, res_str)
+                        if parsed is not None:
+                            return parsed
                     except (TimeoutError, ConnectionError, OSError):
-                        # Never cascade a dead/stalled transport into N sequential per-region timeouts
+                        self._cached_region_proc_key = None
                         raise
                     except Exception:  # noqa: BLE001
-                        pass
+                        # Clear stale proc cache (e.g. external OpenOCD restarted) and fall back cleanly
+                        self._cached_region_proc_key = None
+                        if len(regions) > 1:
+                            parts = [f'lappend _out [join {b} ","]' for b in parts_body]
+                            script = 'set _out [list]; ' + "; ".join(parts) + '; join $_out "|"'
+                            try:
+                                res_str = tcl.eval_checked(script)
+                                parsed = _parse_batched_read_chunks(spans, res_str)
+                                if parsed is not None:
+                                    return parsed
+                            except (TimeoutError, ConnectionError, OSError):
+                                # Never cascade a dead/stalled transport into N sequential per-region timeouts
+                                raise
+                            except Exception:  # noqa: BLE001
+                                pass
             return {id(r): self._read_exact(r.addr, r.size) for r in regions}
 
     def write(self, addr: int, data: bytes) -> None:

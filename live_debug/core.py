@@ -219,7 +219,7 @@ _CFG_KEYS = (
     "animations", "wave_line_width", "wave_style", "wave_subplots", "wave_normalize",
     "workspace_windows", "presets", "active_preset",
     "default_poll_ms", "default_speed_khz", "default_wave_hz", "csv_precision",
-    "csv_mode", "jlink_hss", "auto_check_update", "skipped_update_version",
+    "csv_mode", "jlink_hss", "adaptive_poll_pace", "auto_check_update", "skipped_update_version",
 )
 
 HIST_LIMIT = 20000
@@ -344,6 +344,7 @@ def build_initial_config(available_families: set[str] | None = None,
         "csv_precision": 9,
         "csv_mode": "raw",
         "jlink_hss": True,
+        "adaptive_poll_pace": False,
         "auto_check_update": True,
         "skipped_update_version": "",
         "pose_follow_idx": -1,
@@ -371,7 +372,7 @@ def build_initial_config(available_families: set[str] | None = None,
                 "animations", "wave_line_width", "wave_style",
                 "default_poll_ms", "default_speed_khz", "default_probe", "default_probe_target",
                 "default_wave_hz", "csv_precision",
-                "csv_mode", "jlink_hss", "auto_check_update", "skipped_update_version",
+                "csv_mode", "jlink_hss", "adaptive_poll_pace", "auto_check_update", "skipped_update_version",
                 "bg_image_path", "bg_fit", "bg_blur", "bg_opacity",
                 "bg_dim", "bg_win_opacity")
         for k in list(saved):
@@ -399,7 +400,7 @@ def build_initial_config(available_families: set[str] | None = None,
             except (TypeError, ValueError):
                 continue
         elif k in ("archive", "animations", "pose_follow_rot", "jlink_hss",
-                   "wave_normalize", "auto_check_update"):
+                   "adaptive_poll_pace", "wave_normalize", "auto_check_update"):
             v = bool(v)
         elif k == "skipped_update_version":
             v = str(v or "")
@@ -430,6 +431,44 @@ def build_initial_config(available_families: set[str] | None = None,
                 continue
         cfg[k] = v
     return cfg
+
+
+def advance_poll_pacing(
+    t_before: float,
+    t_after: float,
+    period: float,
+    next_deadline: float,
+    pacing_ready: bool,
+    *,
+    is_mock: bool = False,
+    adaptive: bool = False,
+) -> tuple[int, float, float, bool]:
+    """Compute skip-beat increment and next loop deadline without runaway double-counting."""
+    p = max(1e-4, float(period))
+    if not pacing_ready:
+        next_start = t_before + p
+        new_deadline = max(t_after, next_start) + p
+        return (0, next_start, new_deadline, True)
+
+    over = t_after - next_deadline
+    if adaptive:
+        if over >= 0.0:
+            return (0, t_after, t_after + p, True)
+        return (0, next_deadline, next_deadline + p, True)
+
+    tol = max(0.0005, min(0.0015, p * 0.20))
+    skip_inc = 0
+    step = 1
+    if not is_mock and over > (p + tol):
+        skip_inc = max(1, int((over - tol) // p))
+        step = 1 + skip_inc
+    new_deadline = next_deadline + step * p
+    sleep_until = next_deadline if step == 1 else (new_deadline - p)
+    if (t_after - new_deadline) > p:
+        # Guard against OS suspend / GUI freeze causing stale negative deadlines later
+        new_deadline = t_after + p
+        sleep_until = t_after
+    return (skip_inc, sleep_until, new_deadline, True)
 
 
 def _parse_range(s: str, default: float = 1.4) -> tuple[float, float]:

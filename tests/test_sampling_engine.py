@@ -22,7 +22,7 @@ from live_debug.backend import (
     coalesce_read_regions,
     pack_value,
 )
-from live_debug.core import WatchItem
+from live_debug.core import WatchItem, advance_poll_pacing
 from live_debug.qt_app import LiveDebugMainWindow
 from live_debug.qt_dialogs import SettingsDialog, TargetPopover
 
@@ -234,6 +234,118 @@ class TestSamplingEngine(unittest.TestCase):
                 sdlg._apply()
                 self.assertTrue(win.cfg["jlink_hss"])
                 self.assertAlmostEqual(win.cfg["default_poll_ms"], 4.0, places=2)
+            finally:
+                sdlg.close()
+            win.close()
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+            tmp_cfg.cleanup()
+
+    def test_poll_pacing_non_cascading_and_adaptive_mode(self) -> None:
+        # 1) Normal probe RTT < period + minor OS jitter -> 0 false skips
+        period = 0.001  # 1000 Hz
+        deadline = 0.0
+        ready = False
+        skips_jitter = 0
+        t = 0.0
+        for i in range(10):
+            rtt = 0.00035 if i != 4 else 0.00085
+            skip, sleep_until, deadline, ready = advance_poll_pacing(
+                t, t + rtt, period, deadline, ready, is_mock=False, adaptive=False
+            )
+            skips_jitter += skip
+            t = max(t + rtt, sleep_until)
+        self.assertEqual(skips_jitter, 0)
+
+        # 2) Persistent RTT > period (1.5 ms on 1.0 ms target -> ~666 Hz vs 1000 Hz):
+        # must count ~9-10 skips over 20 frames (NOT 1+2+3+... runaway inflation!)
+        deadline = 0.0
+        ready = False
+        skips_slow = 0
+        t = 0.0
+        for _ in range(21):
+            skip, sleep_until, deadline, ready = advance_poll_pacing(
+                t, t + 0.0015, period, deadline, ready, is_mock=False, adaptive=False
+            )
+            skips_slow += skip
+            t = max(t + 0.0015, sleep_until)
+        self.assertLessEqual(skips_slow, 12)
+        self.assertGreaterEqual(skips_slow, 8)
+
+        # 3) adaptive=True suppresses skips when RTT > period, yet paces when RTT < period
+        deadline = 0.0
+        ready = False
+        t = 0.0
+        for idx in range(10):
+            skip, sleep_until, deadline, ready = advance_poll_pacing(
+                t, t + 0.0025, period, deadline, ready, is_mock=False, adaptive=True
+            )
+            self.assertEqual(skip, 0)
+            self.assertLessEqual(sleep_until, t + 0.0025 + 1e-12)
+            if idx >= 1:
+                self.assertAlmostEqual(sleep_until, t + 0.0025, places=9)
+            t = max(t + 0.0025, sleep_until)
+
+        deadline = 0.0
+        ready = False
+        skip, sleep_until, deadline, ready = advance_poll_pacing(
+            0.0, 0.0002, 0.005, deadline, ready, is_mock=False, adaptive=True
+        )
+        self.assertEqual(skip, 0)
+        self.assertGreater(sleep_until, 0.004)
+
+        # 4) UI integration: TargetPopover & SettingsDialog persist adaptive_poll_pace & clear skip badge
+        _ensure_app()
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        tmp_cfg = tempfile.TemporaryDirectory()
+        os.environ["XDG_CONFIG_HOME"] = tmp_cfg.name
+        try:
+            win = LiveDebugMainWindow(theme_override="dark")
+            win._fps_last = 60
+            win._smp_last = 350
+            win._acq_mode = "CMSIS-DAP · SWD×2"
+            win._skip_count = 42
+            win._update_status_bar()
+            self.assertIn("跳拍 42", win.sb_metrics.text())
+
+            pop = TargetPopover(
+                win,
+                lambda: {
+                    "elf": "",
+                    "device": "STM32F407IG",
+                    "speed": 4000,
+                    "poll_ms": 1.0,
+                    "mock": False,
+                    "probe": "cmsis_dap",
+                    "probe_target": "",
+                    "adaptive_poll_pace": win.cfg.get("adaptive_poll_pace", False),
+                },
+                win._apply_target_state,
+                win._last_dir,
+                win._remember_dir,
+            )
+            pop.adaptive_chk.setChecked(True)
+            pop._finish()
+            self.assertTrue(win.cfg["adaptive_poll_pace"])
+            self.assertEqual(win._skip_count, 0)
+            self.assertNotIn("跳拍", win.sb_metrics.text())
+            self.assertIn("超限自动按探针极速采样", win.sb_metrics.toolTip())
+
+            snap = win._capture_profile_snapshot("p1")
+            self.assertTrue(snap["collection"]["adaptive_poll_pace"])
+            win.cfg["adaptive_poll_pace"] = False
+            win._apply_profile_snapshot(snap, apply_collection=True)
+            self.assertTrue(win.cfg["adaptive_poll_pace"])
+
+            sdlg = SettingsDialog(win, win.cfg, win._apply_cfg, win._log)
+            try:
+                self.assertTrue(sdlg.adaptive_pace_chk.isChecked())
+                sdlg.adaptive_pace_chk.setChecked(False)
+                sdlg._apply()
+                self.assertFalse(win.cfg["adaptive_poll_pace"])
             finally:
                 sdlg.close()
             win.close()

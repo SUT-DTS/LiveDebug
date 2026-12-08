@@ -224,7 +224,22 @@ class _OpenOCDTclServer(socketserver.ThreadingTCPServer):
         self.target = target
         self.legacy_011 = legacy_011
         self.commands_seen: list[str] = []
+        self._ld_p_expr = ""
         super().__init__(("127.0.0.1", 0), _OpenOCDTclHandler)
+
+    def _eval_batched_reads(self, expr: str) -> str:
+        import re
+
+        calls = re.findall(r"read_memory\s+(0x[0-9a-fA-F]+|\d+)\s+(\d+)\s+(\d+)", expr)
+        chunks: list[str] = []
+        for a_s, w_s, c_s in calls:
+            addr, width, cnt = int(a_s, 0), int(w_s), int(c_s)
+            raw = self.target.read(addr, cnt * (width // 8))
+            fmt = {32: "<I", 16: "<H", 8: "<B"}[width]
+            step = width // 8
+            vals = [f"0x{struct.unpack_from(fmt, raw, i * step)[0]:X}" for i in range(cnt)]
+            chunks.append(",".join(vals))
+        return "OK:" + "|".join(chunks)
 
     def eval_script(self, script: str) -> str:
         self.commands_seen.append(script)
@@ -233,18 +248,7 @@ class _OpenOCDTclServer(socketserver.ThreadingTCPServer):
             return ""
         # Handle batched read_memory script used by OpenOCDBackend.read_regions
         if s.startswith("if {[catch { set _out [list];"):
-            import re
-
-            calls = re.findall(r"read_memory\s+(0x[0-9a-fA-F]+|\d+)\s+(\d+)\s+(\d+)", s)
-            chunks: list[str] = []
-            for a_s, w_s, c_s in calls:
-                addr, width, cnt = int(a_s, 0), int(w_s), int(c_s)
-                raw = self.target.read(addr, cnt * (width // 8))
-                fmt = {32: "<I", 16: "<H", 8: "<B"}[width]
-                step = width // 8
-                vals = [f"0x{struct.unpack_from(fmt, raw, i * step)[0]:X}" for i in range(cnt)]
-                chunks.append(",".join(vals))
-            return "OK:" + "|".join(chunks)
+            return self._eval_batched_reads(s)
 
         # Unwrap our `if {[catch { ... } _ld_r]}` wrapper
         import re
@@ -253,6 +257,16 @@ class _OpenOCDTclServer(socketserver.ThreadingTCPServer):
         m_chk = re.search(r"catch \{\s*(.*?)\s*\} _ld_r", s)
         inner = m_cap.group(1) if m_cap else (m_chk.group(1) if m_chk else s)
         is_cap = bool(m_cap)
+
+        if inner.startswith("proc _ld_p "):
+            if self.legacy_011:
+                return 'ERR:invalid command name "read_memory"'
+            self._ld_p_expr = inner
+            return "OK:"
+        if inner == "_ld_p":
+            if not self._ld_p_expr:
+                return 'ERR:invalid command name "_ld_p"'
+            return self._eval_batched_reads(self._ld_p_expr)
 
         if inner == "target current":
             return "OK:stm32h7x.cpu"
@@ -598,6 +612,47 @@ class TestOpenOCDAndGdbBackends(unittest.TestCase):
             self.assertEqual(snap["scb_regs"]["BFAR"], 0x4002_3800)
             self.assertEqual(snap["stacked_words"][6], 0x0800_1234)
             self.assertEqual(snap["stack_source"], "PSP")
+        finally:
+            be.disconnect()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_openocd_cached_proc_reuse_and_invalidation(self) -> None:
+        tgt = _MockTargetMemory()
+        struct.pack_into("<I", tgt.mem, 0x100, 0x12345678)
+        struct.pack_into("<f", tgt.mem, 0x180, -2.5)
+        struct.pack_into("<I", tgt.mem, 0x1C0, 0xA5A55A5A)
+        srv = _OpenOCDTclServer(tgt, legacy_011=False)
+        t = __import__("threading").Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        port = srv.server_address[1]
+        be = OpenOCDBackend(device="STM32H723VG", probe_target=f"127.0.0.1:{port}", probe_label="OpenOCD")
+        try:
+            self.assertTrue(be.connect(mode="attach"))
+            srv.commands_seen.clear()
+            r1 = ReadRegion(addr=0x2000_0100, size=4)
+            r2 = ReadRegion(addr=0x2000_0180, size=4)
+            for _ in range(4):
+                blobs = be.read_regions([r1, r2])
+                self.assertEqual(blobs[id(r1)], struct.pack("<I", 0x12345678))
+                self.assertAlmostEqual(struct.unpack("<f", blobs[id(r2)])[0], -2.5, places=5)
+            # Compiled proc `_ld_p` registered only ONCE across repeated polls of the same layout
+            proc_defs = [c for c in srv.commands_seen if "proc _ld_p " in c]
+            self.assertEqual(len(proc_defs), 1)
+
+            # Changing region layout redefines `_ld_p`; TCP reconnect invalidates cache cleanly
+            r3 = ReadRegion(addr=0x2000_01C0, size=4)
+            blobs2 = be.read_regions([r1, r2, r3])
+            self.assertEqual(blobs2[id(r3)], struct.pack("<I", 0xA5A55A5A))
+            proc_defs = [c for c in srv.commands_seen if "proc _ld_p " in c]
+            self.assertEqual(len(proc_defs), 2)
+
+            be._tcl.close()
+            srv._ld_p_expr = ""
+            blobs3 = be.read_regions([r1, r2, r3])
+            self.assertEqual(blobs3[id(r1)], struct.pack("<I", 0x12345678))
+            proc_defs = [c for c in srv.commands_seen if "proc _ld_p " in c]
+            self.assertEqual(len(proc_defs), 3)
         finally:
             be.disconnect()
             srv.shutdown()
