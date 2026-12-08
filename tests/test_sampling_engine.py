@@ -37,8 +37,9 @@ def _ensure_app() -> QApplication:
 class _FakeHssDll:
     """Mock DLL simulating SEGGER JLINK_HSS_* C ABI and 32-bit us rollover."""
 
-    def __init__(self, fail_start_rc: int = 0) -> None:
+    def __init__(self, fail_start_rc: int = 0, max_freq: int = 10000) -> None:
         self.fail_start_rc = fail_start_rc
+        self.max_freq = int(max_freq)
         self.started_blocks: list[tuple[int, int, int, int]] = []
         self.start_period_us: int | None = None
         self.start_flags: int | None = None
@@ -48,7 +49,7 @@ class _FakeHssDll:
     def JLINK_HSS_GetCaps(self, p_caps) -> int:
         caps = ctypes.cast(p_caps, ctypes.POINTER(_HssCaps)).contents
         caps.MaxBlocks = 10
-        caps.MaxFreq = 10000
+        caps.MaxFreq = self.max_freq
         caps.Caps = 2
         return 0
 
@@ -484,6 +485,127 @@ class TestSamplingEngine(unittest.TestCase):
         finally:
             canvas.cleanup()
             canvas.close()
+
+    def test_jlink_connect_and_reset_reapply_swd_speed(self) -> None:
+        import live_debug.backend as backend_mod
+
+        class _FakeJLink:
+            MAX_JTAG_SPEED = 50000
+            MIN_JTAG_SPEED = 5
+
+            def __init__(self) -> None:
+                self.serial_number = 29734569
+                self.hardware_version = 97000
+                self.speed = 2000
+                self.speed_history: list[int] = []
+                self.closed = False
+
+            def open(self, **_kw) -> None:
+                pass
+
+            def set_tif(self, _tif) -> None:
+                pass
+
+            def set_speed(self, spd: int) -> None:
+                self.speed = int(spd)
+                self.speed_history.append(int(spd))
+
+            def connect(self, _dev: str) -> None:
+                # Reproduce pylink.JLink.connect(speed='auto') resetting speed to 2000 kHz
+                self.speed = 2000
+
+            def reset(self, halt: bool = False) -> None:
+                _ = halt
+                self.speed = 2000
+
+            def halted(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                self.closed = True
+
+        orig_open = backend_mod._open_pylink_instance
+        fake = _FakeJLink()
+        backend_mod._open_pylink_instance = lambda _mod: fake
+        try:
+            jb = JLinkBackend(device="STM32F407IG", speed_khz=12000)
+            self.assertTrue(jb.connect(mode="attach"))
+            self.assertEqual(fake.speed, 12000)
+            jb.reset_core(halt=False)
+            self.assertEqual(fake.speed, 12000)
+            jb.set_speed(8000)
+            self.assertEqual(fake.speed, 8000)
+            jb.disconnect()
+            self.assertTrue(fake.closed)
+
+            fake2 = _FakeJLink()
+            backend_mod._open_pylink_instance = lambda _mod: fake2
+            jb2 = JLinkBackend(device="STM32F407IG", speed_khz=12000)
+            self.assertTrue(jb2.connect(mode="download"))
+            self.assertEqual(fake2.speed, 12000)
+            jb2.disconnect()
+        finally:
+            backend_mod._open_pylink_instance = orig_open
+
+    def test_mainwindow_hss_bypasses_when_target_hz_exceeds_max_freq(self) -> None:
+        tmp_cfg = tempfile.TemporaryDirectory()
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = tmp_cfg.name
+        qapp = _ensure_app()
+        try:
+            win = LiveDebugMainWindow(theme_override="dark")
+            win.cfg["animations"] = False
+            win.cfg["jlink_hss"] = True
+            win.poll_ms = 0.5  # 2000 Hz target > 1000 Hz probe HSS cap
+            v_a = Var("sig", 0x2000_0000, 4, "f32", 1)
+            win.symbols = [v_a]
+            win._add_watch(v_a)
+
+            dll = _FakeHssDll(max_freq=1000)
+            dll.chunks.append(struct.pack("<IfIf", 0, 11.0, 2000, 12.0))
+            swd_reads = 0
+
+            def fake_mem_read(_addr: int, _sz: int):
+                nonlocal swd_reads
+                swd_reads += 1
+                return pack_value(v_a, [25.0])
+
+            jb = JLinkBackend()
+            jb._jlink = types.SimpleNamespace(
+                _dll=dll,
+                _hss_fake_dll=True,
+                memory_read=fake_mem_read,
+                memory_write=lambda addr, data: None,
+                close=lambda: None,
+            )
+            jb._connected = True
+            win.backend = jb
+            win._start_polling()
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 0.25 and swd_reads < 10:
+                qapp.processEvents()
+                time.sleep(0.01)
+            self.assertGreaterEqual(swd_reads, 10)
+            self.assertEqual(dll.started_blocks, [])
+            self.assertIn("SWD×1", win._acq_mode)
+
+            # Dropping below max_freq (500 Hz <= 1000 Hz) seamlessly engages HSS without restart
+            win._poll_val = 2.0
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 0.25 and not jb.hss_active:
+                qapp.processEvents()
+                time.sleep(0.01)
+            win._stop_polling()
+            qapp.processEvents()
+            self.assertEqual(len(dll.started_blocks), 1)
+            self.assertEqual(dll.start_period_us, 2000)
+            win.close()
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+            tmp_cfg.cleanup()
 
 
 if __name__ == "__main__":

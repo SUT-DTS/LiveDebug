@@ -1139,6 +1139,11 @@ class LiveDebugMainWindow(QWidget):
             if probe_changed and self.backend is not None and self.backend.connected:
                 self._stop_session()
                 self._log(f"已切换调试探针为 {probe_display_name(new_probe)}，请重新点击连接", "info")
+            elif self.backend is not None and self.backend.connected and hasattr(self.backend, "set_speed"):
+                try:
+                    self.backend.set_speed(self.speed_khz)
+                except Exception:  # noqa: BLE001
+                    pass
             if elf_changed:
                 self._clear_all_watches_and_views()
                 if self.backend is not None and self.backend.connected:
@@ -3392,6 +3397,7 @@ class LiveDebugMainWindow(QWidget):
         hss_key: tuple | None = None
         hss_regions: list[ReadRegion] = []
         hss_logged = False
+        hss_rate_bypass_logged = False
         hss_restarted_on_stall = False
         last_hss_data_mono = time.monotonic()
         hss_rate_win_t0 = time.monotonic()
@@ -3407,8 +3413,9 @@ class LiveDebugMainWindow(QWidget):
         prev_switch_interval: float | None = None
         try:
             prev_switch_interval = sys.getswitchinterval()
-            if prev_switch_interval > 0.0005:
-                sys.setswitchinterval(0.0005)
+            target_sw_int = 0.0001 if not is_mock else 0.0005
+            if prev_switch_interval > target_sw_int:
+                sys.setswitchinterval(target_sw_int)
         except Exception:  # noqa: BLE001
             prev_switch_interval = None
 
@@ -3500,10 +3507,23 @@ class LiveDebugMainWindow(QWidget):
                             )
                     if not hss_disabled and hss_caps is not None:
                         max_freq = int(hss_caps.get("max_freq", 0) or 0)
+                        target_hz = 1.0 / period
                         min_period_us = max(10, (1_000_000 + max_freq - 1) // max_freq) if max_freq > 0 else 10
                         period_us = max(min_period_us, int(round(period * 1_000_000.0)))
                         want_hss_key = (cached_key, period_us)
-                        if not self.backend.hss_active or hss_key != want_hss_key:
+                        if max_freq > 0 and target_hz > max_freq * 1.05:
+                            if self.backend.hss_active:
+                                self.backend.hss_stop()
+                            hss_key = None
+                            if not hss_rate_bypass_logged:
+                                hss_rate_bypass_logged = True
+                                self._queue.put((
+                                    "log",
+                                    run_id,
+                                    f"目标采样 {target_hz:.0f} Hz 高于探针 HSS 上限 ({max_freq} Hz)，已自动切换 SWD 块合并高速轮询",
+                                    "info",
+                                ))
+                        elif not self.backend.hss_active or hss_key != want_hss_key:
                             cand_regions = regions
                             if len(cand_regions) > hss_caps["max_blocks"]:
                                 cand_regions = coalesce_read_regions(all_vars, max_gap=256, max_block_bytes=1024)
@@ -3827,11 +3847,13 @@ class LiveDebugMainWindow(QWidget):
             else [sw for sw in self.stage.windows if not sw.minimized]
         )
         high_rate = bool(self._running and not self._paused and float(self._poll_val) <= 2.0)
+        ultra_rate = bool(high_rate and float(self._poll_val) <= 1.0 and not isinstance(self.backend, MockBackend))
         vis_waves = [sw.content for sw in vis_wins if isinstance(sw.content, WaveView)]
         if vis_waves and self._wave_dirty:
             hz = max(1.0, min(1000.0, max(w.canvas.display_hz for w in vis_waves)))
-            # Keep smooth <= 66 FPS (wave) / <= 31 FPS (3D) during >= 500 Hz SWD acquisition to cut OpenGL GIL load
-            gate_w = max(0.015 if high_rate else 0.008, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
+            # Keep smooth <= 31/66 FPS (wave) / <= 22/31 FPS (3D) during >= 1000/500 Hz SWD acquisition to cut OpenGL GIL load
+            min_w = 0.032 if ultra_rate else (0.015 if high_rate else 0.008)
+            gate_w = max(min_w, (1.0 / hz) * (0.85 if hz > 100.0 else 0.90))
             if now - self._last_wave_draw >= gate_w:
                 self._last_wave_draw = now
                 self._wave_dirty = False
@@ -3841,7 +3863,12 @@ class LiveDebugMainWindow(QWidget):
         vis_poses = [sw.content for sw in vis_wins if isinstance(sw.content, PoseView)]
         if vis_poses and self._pose_dirty:
             cost = max(p.canvas.pose_cost for p in vis_poses)
-            min_p = 0.032 if (vis_waves and high_rate) else (0.016 if vis_waves else 0.008)
+            if vis_waves and ultra_rate:
+                min_p = 0.045
+            elif vis_waves and high_rate:
+                min_p = 0.032
+            else:
+                min_p = 0.016 if vis_waves else 0.008
             gate_p = max(min_p, min(0.25, cost * 1.10))
             if now - self._last_pose_draw >= gate_p:
                 self._last_pose_draw = now

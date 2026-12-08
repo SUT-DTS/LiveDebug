@@ -2252,7 +2252,7 @@ class TestQtAppIntegration(unittest.TestCase):
                 win = LiveDebugMainWindow(theme_override="dark")
                 win.cfg["animations"] = False
                 win.cfg["jlink_hss"] = True
-                win.poll_ms = 0.5  # 2000 Hz requested -> must clamp >= 1000 us on 1000 Hz probe!
+                win.poll_ms = 1.0  # 1000 Hz within 1000 Hz probe HSS cap (multivar still falls back to SWD)
                 win.show()
 
                 be = JLinkBackend(device="STM32F407IG")

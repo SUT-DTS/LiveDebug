@@ -1406,6 +1406,9 @@ class JLinkBackend:
         self._hss_read_buf = None
         self._hss_read_buf_size = 0
         self._hss_proto_dll_id: int | None = None
+        self._read_proto_dll_id: int | None = None
+        self._read_buf = None
+        self._read_buf_size: int = 0
 
     @property
     def connected(self) -> bool:
@@ -1426,6 +1429,39 @@ class JLinkBackend:
     @property
     def hss_glitch_count(self) -> int:
         return self._hss_glitch_count
+
+    def _apply_speed_unlocked(self, speed_khz: int) -> None:
+        if self._jlink is None:
+            return
+        set_fn = getattr(self._jlink, "set_speed", None)
+        if not callable(set_fn):
+            return
+        max_spd = int(getattr(self._jlink, "MAX_JTAG_SPEED", 50000) or 50000)
+        min_spd = int(getattr(self._jlink, "MIN_JTAG_SPEED", 5) or 5)
+        set_fn(max(min_spd, min(max_spd, int(speed_khz))))
+
+    def set_speed(self, speed_khz: int) -> None:
+        """Update SWD/JTAG clock frequency in kHz and apply immediately if connected."""
+        self.speed_khz = int(speed_khz)
+        with self._io_lock:
+            if self._connected:
+                self._apply_speed_unlocked(self.speed_khz)
+
+    def _ensure_read_protos_and_buf(self, dll, size: int):
+        if isinstance(dll, ctypes.CDLL) and self._read_proto_dll_id != id(dll):
+            fn = getattr(dll, "JLINKARM_ReadMemEx", None)
+            if callable(fn):
+                try:
+                    fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+                    fn.restype = ctypes.c_int
+                except (AttributeError, TypeError):
+                    pass
+            self._read_proto_dll_id = id(dll)
+        if self._read_buf is None or self._read_buf_size < size:
+            cap = max(256, int(size))
+            self._read_buf = (ctypes.c_ubyte * cap)()
+            self._read_buf_size = cap
+        return self._read_buf
 
     def _emu_max_mem_block_unlocked(self) -> int | None:
         dll = self._raw_dll()
@@ -1510,8 +1546,10 @@ class JLinkBackend:
             try:
                 tif = getattr(pylink.enums.JLinkInterfaces, self.tif.upper(), pylink.enums.JLinkInterfaces.SWD)
                 self._jlink.set_tif(tif)
-                self._jlink.set_speed(self.speed_khz)
+                self._apply_speed_unlocked(self.speed_khz)
                 self._jlink.connect(target_device)
+                # pylink.JLink.connect defaults to speed='auto' (resetting to 2000 kHz); re-apply requested clock
+                self._apply_speed_unlocked(self.speed_khz)
                 self.device = target_device
             except Exception as exc:
                 try:
@@ -1551,6 +1589,7 @@ class JLinkBackend:
                     self._jlink.reset(halt=False)
                     if self._jlink.halted():
                         self._jlink.restart()
+                    self._apply_speed_unlocked(self.speed_khz)
                 except Exception as exc:
                     self.disconnect()
                     raise RuntimeError(f"J-Link 复位并运行目标芯片失败: {exc}") from exc
@@ -1568,6 +1607,7 @@ class JLinkBackend:
                     self._connected = False
                     self._jlink = None
                     self._hss_proto_dll_id = None
+                    self._read_proto_dll_id = None
 
     def tick(self) -> None:
         pass
@@ -1676,6 +1716,7 @@ class JLinkBackend:
                 raise RuntimeError("J-Link 未连接")
             self.hss_stop()
             self._jlink.reset(halt=bool(halt))
+            self._apply_speed_unlocked(self.speed_khz)
             if halt:
                 return True, self._read_pc_info_unlocked()
             halted_fn = getattr(self._jlink, "halted", None)
@@ -1919,17 +1960,17 @@ class JLinkBackend:
                 end0 = (int(addr) + int(size) + 3) & ~3
                 sz0 = end0 - a0
                 if sz0 > 0 and _is_side_effect_free_mem(a0, sz0):
-                    buf = (ctypes.c_ubyte * sz0)()
+                    buf = self._ensure_read_protos_and_buf(dll, sz0)
                     rc = int(dll.JLINKARM_ReadMemEx(a0, sz0, buf, 4))
                     if rc >= sz0:
                         off = int(addr) - a0
-                        return bytes(buf[off : off + int(size)])
-            buf = (ctypes.c_ubyte * size)()
+                        return ctypes.string_at(ctypes.addressof(buf) + off, int(size))
+            buf = self._ensure_read_protos_and_buf(dll, size)
             rc = int(dll.JLINKARM_ReadMemEx(int(addr), int(size), buf, 0))
             if rc >= size:
-                return bytes(buf[:size])
+                return ctypes.string_at(ctypes.addressof(buf), int(size))
             if rc > 0:
-                return bytes(buf[:rc])
+                return ctypes.string_at(ctypes.addressof(buf), int(rc))
         data = self._jlink.memory_read(addr, size)
         return bytes(data)
 
