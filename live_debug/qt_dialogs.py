@@ -46,6 +46,12 @@ from PySide6.QtWidgets import (
 
 from .backend import _SIZES, Var, format_values, format_var_values
 from .fault import MOCK_FAULT_SCENARIOS, FaultReport
+from .probes import (
+    PROBE_DEFS,
+    PROBE_ORDER,
+    discover_connected_probes,
+    normalize_probe_id,
+)
 from .core import (
     DARK_THEME,
     FIT_METHODS,
@@ -153,7 +159,7 @@ class TargetPopover(QDialog):
         super().__init__(parent)
         self.setWindowTitle("目标与工程配置")
         self.setModal(True)
-        self.setFixedWidth(548)
+        self.setFixedWidth(568)
         self._dlg_anim = DialogOpenAnimator(self)
         self._on_apply = on_apply
         self._last_dir = last_dir
@@ -171,6 +177,12 @@ class TargetPopover(QDialog):
         self._preset_pending_apply = False
 
         st = get_state()
+        init_mock = bool(st.get("mock", False))
+        init_probe = normalize_probe_id(st.get("probe", ""), mock=init_mock)
+        init_probe_target = str(st.get("probe_target", "") or "")
+        self._last_hw_probe = init_probe if init_probe != "mock" else "jlink"
+        self._syncing_probe = False
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(12)
@@ -244,7 +256,7 @@ class TargetPopover(QDialog):
         self.reload_elf_btn.setAutoDefault(False)
         self.reload_elf_btn.setToolTip("立即重新解析当前 ELF 符号表与 DWARF 布局并热更新地址")
         self.reload_elf_btn.setEnabled(
-            self._on_reload_elf is not None and bool(st["elf"]) and not bool(st["mock"])
+            self._on_reload_elf is not None and bool(st["elf"]) and not init_mock
         )
         self.reload_elf_btn.clicked.connect(self._trigger_reload_elf)
         elf_row.addWidget(self.elf_edit, 1)
@@ -256,12 +268,33 @@ class TargetPopover(QDialog):
         self.auto_reload_chk.setChecked(bool(st.get("auto_reload_elf", True)))
         form.addRow("", self.auto_reload_chk)
 
+        probe_row = QHBoxLayout()
+        probe_row.setSpacing(6)
+        self.probe_cb = QComboBox()
+        for pid in PROBE_ORDER:
+            self.probe_cb.addItem(PROBE_DEFS[pid]["label"], pid)
+        p_idx = self.probe_cb.findData(init_probe)
+        self.probe_cb.setCurrentIndex(max(0, p_idx))
+        probe_row.addWidget(self.probe_cb, 1)
+
+        self.scan_probes_btn = QPushButton("扫描")
+        self.scan_probes_btn.setObjectName("ghost")
+        self.scan_probes_btn.setAutoDefault(False)
+        self.scan_probes_btn.setToolTip("自动扫描本机已连接的 J-Link / ST-Link / CMSIS-DAP / probe-rs 探针")
+        self.scan_probes_btn.clicked.connect(self._scan_and_pick_probe)
+        probe_row.addWidget(self.scan_probes_btn)
+        form.addRow("调试探针", probe_row)
+
+        self.probe_target_edit = QLineEdit(init_probe_target)
+        form.addRow("探针地址 / SN", self.probe_target_edit)
+
         self.dev_cb = QComboBox()
         self.dev_cb.setEditable(True)
         self.dev_cb.addItems([
             "STM32F407IG", "STM32F407VG", "STM32F427IG",
-            "STM32F103C8", "STM32F103ZE", "STM32H723VG",
-            "STM32H743VI", "Cortex-M4", "Cortex-M7",
+            "STM32F103C8", "STM32F103ZE", "STM32G474RE",
+            "STM32H723VG", "STM32H743VI", "nRF52840_xxAA",
+            "RP2040", "Cortex-M4", "Cortex-M7",
         ])
         self.dev_cb.setCurrentText(st["device"])
         form.addRow("目标芯片", self.dev_cb)
@@ -279,14 +312,20 @@ class TargetPopover(QDialog):
         form.addRow("采样周期 / 频率", rate_row)
 
         self.mock_chk = QCheckBox("离线模拟 (Mock)")
-        self.mock_chk.setChecked(st["mock"])
+        self.mock_chk.setChecked(init_probe == "mock")
         form.addRow("", self.mock_chk)
         lay.addLayout(form)
 
         self._refresh_presets(active_preset)
         self.preset_cb.currentIndexChanged.connect(self._on_preset_changed)
+        self.probe_cb.currentIndexChanged.connect(self._on_probe_changed)
+        self.mock_chk.toggled.connect(self._on_mock_toggled)
+        self._sync_probe_ui()
+
         for sig in (
             self.elf_edit.textEdited,
+            self.probe_cb.currentIndexChanged,
+            self.probe_target_edit.textEdited,
             self.dev_cb.currentTextChanged,
             self.speed_spin.valueChanged,
             self.poll_spin.valueChanged,
@@ -319,17 +358,91 @@ class TargetPopover(QDialog):
         )
         self.reload_elf_btn.setEnabled(can)
 
+    def _sync_probe_ui(self) -> None:
+        pid = str(self.probe_cb.currentData() or "jlink")
+        meta = PROBE_DEFS.get(pid, PROBE_DEFS["jlink"])
+        self.probe_cb.setToolTip(meta["hint"])
+        self.probe_target_edit.setPlaceholderText(meta["target_ph"])
+        self.probe_target_edit.setToolTip(meta["hint"])
+        is_mock = (pid == "mock")
+        self.probe_target_edit.setEnabled(not is_mock)
+        self.speed_spin.setEnabled(not is_mock)
+        self._sync_elf_reload_btn()
+
+    def _on_probe_changed(self, _idx: int) -> None:
+        if self._syncing_probe:
+            return
+        self._syncing_probe = True
+        try:
+            pid = str(self.probe_cb.currentData() or "jlink")
+            if pid != "mock":
+                self._last_hw_probe = pid
+            self.mock_chk.setChecked(pid == "mock")
+            self._sync_probe_ui()
+        finally:
+            self._syncing_probe = False
+
+    def _on_mock_toggled(self, checked: bool) -> None:
+        if self._syncing_probe:
+            return
+        self._syncing_probe = True
+        try:
+            target_pid = "mock" if checked else (self._last_hw_probe or "jlink")
+            idx = self.probe_cb.findData(target_pid)
+            if idx >= 0:
+                self.probe_cb.setCurrentIndex(idx)
+            self._sync_probe_ui()
+        finally:
+            self._syncing_probe = False
+
+    def _scan_and_pick_probe(self) -> None:
+        p = self.parentWidget()
+        cfg = getattr(p, "cfg", None) if p is not None else None
+        menu = make_themed_menu(self, cfg if isinstance(cfg, dict) else None)
+        found = discover_connected_probes()
+        if not found:
+            a = menu.addAction("(未检测到已接入的硬件调试探针)")
+            a.setEnabled(False)
+        else:
+            counts: dict[str, int] = {}
+            for item in found:
+                counts[item.probe_type] = counts.get(item.probe_type, 0) + 1
+            for item in found:
+                multi = counts.get(item.probe_type, 0) > 1
+                act = menu.addAction(
+                    item.menu_label(),
+                    lambda _chk=False, it=item, fill_sn=multi: self._apply_scanned_probe(it, fill_sn),
+                )
+                act.setToolTip(item.description or item.label)
+        menu.exec(self.scan_probes_btn.mapToGlobal(self.scan_probes_btn.rect().bottomLeft()))
+
+    def _apply_scanned_probe(self, item, fill_serial: bool = False) -> None:
+        idx = self.probe_cb.findData(item.probe_type)
+        if idx >= 0:
+            self.probe_cb.setCurrentIndex(idx)
+        # Only pre-fill serial when disambiguating multiple probes of the same type
+        if fill_serial and item.serial:
+            self.probe_target_edit.setText(item.serial)
+        elif not self.probe_target_edit.text().strip():
+            self.probe_target_edit.setText("")
+        self._mark_manual_edit()
+
     def _mark_manual_edit(self, *_args) -> None:
         if not self._loading_preset:
             self._preset_pending_apply = False
 
     def _current_target_dict(self) -> dict:
+        pid = str(self.probe_cb.currentData() or ("mock" if self.mock_chk.isChecked() else "jlink"))
+        if self.mock_chk.isChecked():
+            pid = "mock"
         return {
             "elf": self.elf_edit.text().strip(),
             "device": self.dev_cb.currentText().strip() or "STM32F407IG",
             "speed": int(self.speed_spin.value()),
             "poll_ms": float(self.poll_spin.value()),
-            "mock": bool(self.mock_chk.isChecked()),
+            "mock": (pid == "mock"),
+            "probe": pid,
+            "probe_target": self.probe_target_edit.text().strip(),
             "auto_reload_elf": bool(self.auto_reload_chk.isChecked()),
         }
 
@@ -421,7 +534,19 @@ class TargetPopover(QDialog):
             self.dev_cb.setCurrentText(str(t.get("device", "STM32F407IG")))
             self.speed_spin.setValue(max(100, min(50000, int(t.get("speed", 4000)))))
             self.poll_spin.setValue(max(0.10, min(5000.0, float(t.get("poll_ms", 4.0)))))
-            self.mock_chk.setChecked(bool(t.get("mock", False)))
+            pid = normalize_probe_id(t.get("probe", ""), mock=bool(t.get("mock", False)))
+            if pid != "mock":
+                self._last_hw_probe = pid
+            self._syncing_probe = True
+            try:
+                p_idx = self.probe_cb.findData(pid)
+                if p_idx >= 0:
+                    self.probe_cb.setCurrentIndex(p_idx)
+                self.probe_target_edit.setText(str(t.get("probe_target", "") or ""))
+                self.mock_chk.setChecked(pid == "mock")
+                self._sync_probe_ui()
+            finally:
+                self._syncing_probe = False
             if "auto_reload_elf" in t:
                 self.auto_reload_chk.setChecked(bool(t.get("auto_reload_elf", True)))
         finally:

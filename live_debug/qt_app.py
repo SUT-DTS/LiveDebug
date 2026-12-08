@@ -99,6 +99,12 @@ from .qt_theme import (
 )
 from .elfsyms import infer_dtype, list_symbols, load_dwarf_types
 from .fault import FaultReport, analyze_fault_snapshot
+from .probes import (
+    PROBE_ORDER,
+    create_probe_backend,
+    normalize_probe_id,
+    probe_display_name,
+)
 from .qt_dialogs import (
     FaultDiagnosisDialog,
     HistoryDialog,
@@ -120,7 +126,8 @@ class LiveDebugMainWindow(QWidget):
     """Full-screen Material Design 3 HUD debugger window."""
 
     def __init__(self, elf_path: str = "", device: str = "STM32F407IG",
-                 theme_override: str = "", project_path: str = "") -> None:
+                 theme_override: str = "", project_path: str = "",
+                 probe: str = "", probe_target: str = "") -> None:
         super().__init__()
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self._closing = False
@@ -134,7 +141,14 @@ class LiveDebugMainWindow(QWidget):
         self.device_name = device
         self.speed_khz = int(self.cfg.get("default_speed_khz", 4000))
         self.poll_ms = float(self.cfg.get("default_poll_ms", 4.0))
-        self.mock_mode = False
+        self.probe_type = normalize_probe_id(
+            probe or self.cfg.get("default_probe", "jlink"),
+            mock=False,
+        )
+        self.probe_target = str(
+            probe_target or self.cfg.get("default_probe_target", "") or ""
+        ).strip()
+        self.mock_mode = (self.probe_type == "mock")
         self.project_path: str = ""
         self.project_name: str = ""
 
@@ -943,13 +957,17 @@ class LiveDebugMainWindow(QWidget):
         ms_str = f"{ms_val:.2f}".rstrip("0").rstrip(".")
         hz_val = 1000.0 / ms_val
         hz_str = f"{hz_val:.0f}Hz" if hz_val >= 10.0 else f"{hz_val:.1f}Hz"
-        if self.mock_mode:
+        if self.mock_mode or self.probe_type == "mock":
             txt = f"Mock · {ms_str}ms ({hz_str}) ▾"
         else:
             elf = Path(self.elf_path).name if self.elf_path else "未选 ELF"
             if len(elf) > 20:
                 elf = elf[:17] + "…"
-            txt = f"{elf} · {self.device_name} · {hz_str} ▾"
+            if self.probe_type == "jlink":
+                txt = f"{elf} · {self.device_name} · {hz_str} ▾"
+            else:
+                ptag = probe_display_name(self.probe_type, short=True)
+                txt = f"{elf} · {ptag} · {self.device_name} · {hz_str} ▾"
         if self.project_name:
             pn = self.project_name if len(self.project_name) <= 14 else (self.project_name[:12] + "…")
             txt = f"[{pn}] {txt}"
@@ -964,6 +982,8 @@ class LiveDebugMainWindow(QWidget):
                 "speed": self.speed_khz,
                 "poll_ms": self.poll_ms,
                 "mock": self.mock_mode,
+                "probe": self.probe_type,
+                "probe_target": self.probe_target,
                 "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
             },
             on_apply=self._apply_target_state,
@@ -1064,14 +1084,21 @@ class LiveDebugMainWindow(QWidget):
         old_elf = self._norm_elf_key(self.elf_path)
         new_elf = self._norm_elf_key(str(st["elf"]))
         old_mock = bool(self.mock_mode)
-        new_mock = bool(st["mock"])
+        old_probe = str(self.probe_type)
+        old_pt = str(self.probe_target)
+        new_probe = normalize_probe_id(st.get("probe", ""), mock=bool(st.get("mock", False)))
+        new_mock = (new_probe == "mock")
+        new_pt = str(st.get("probe_target", "") or "").strip() if "probe_target" in st else old_pt
         elf_changed = new_elf != old_elf
         mock_changed = new_mock != old_mock
+        probe_changed = new_probe != old_probe or new_pt != old_pt
 
         self.elf_path = str(st["elf"]).strip()
         self.device_name = str(st["device"])
         self.speed_khz = int(st["speed"])
         self.poll_ms = max(0.1, float(st["poll_ms"]))
+        self.probe_type = new_probe
+        self.probe_target = new_pt
         self.mock_mode = new_mock
         self._poll_val = self.poll_ms
         if "auto_reload_elf" in st:
@@ -1089,17 +1116,21 @@ class LiveDebugMainWindow(QWidget):
             self._clear_all_watches_and_views()
             self._refresh_offline_symbols_for_target()
             self._log("已切换数据源模式，已清空旧工程变量", "info")
-        elif elf_changed:
-            self._clear_all_watches_and_views()
-            if self.backend is not None and self.backend.connected:
-                self._load_symbols_from_backend()
-                if self.elf_path and Path(self.elf_path).is_file():
-                    self._start_dwarf_loader(self.elf_path)
-            else:
-                self._refresh_offline_symbols_for_target(start_dwarf=True)
-            self._record_elf_stat()
-            nm = Path(self.elf_path).name if self.elf_path else "未选择"
-            self._log(f"已切换目标 ELF ({nm})，已清空旧工程变量", "info")
+        else:
+            if probe_changed and self.backend is not None and self.backend.connected:
+                self._stop_session()
+                self._log(f"已切换调试探针为 {probe_display_name(new_probe)}，请重新点击连接", "info")
+            if elf_changed:
+                self._clear_all_watches_and_views()
+                if self.backend is not None and self.backend.connected:
+                    self._load_symbols_from_backend()
+                    if self.elf_path and Path(self.elf_path).is_file():
+                        self._start_dwarf_loader(self.elf_path)
+                else:
+                    self._refresh_offline_symbols_for_target(start_dwarf=True)
+                self._record_elf_stat()
+                nm = Path(self.elf_path).name if self.elf_path else "未选择"
+                self._log(f"已切换目标 ELF ({nm})，已清空旧工程变量", "info")
 
     def backdrop_sig(self, t_bucket: int = 0) -> tuple:
         """Return throttled backdrop state signature so top-level frosted dialogs track live changes."""
@@ -1152,9 +1183,14 @@ class LiveDebugMainWindow(QWidget):
                 "speed": self.speed_khz,
                 "poll_ms": self.poll_ms,
                 "mock": self.mock_mode,
+                "probe": self.probe_type,
+                "probe_target": self.probe_target,
                 "auto_reload_elf": bool(self.cfg.get("auto_reload_elf", True)),
             }
         tgt.setdefault("auto_reload_elf", bool(self.cfg.get("auto_reload_elf", True)))
+        tgt["probe"] = normalize_probe_id(tgt.get("probe", ""), mock=bool(tgt.get("mock", False)))
+        tgt["mock"] = (tgt["probe"] == "mock")
+        tgt.setdefault("probe_target", self.probe_target)
         watch_snap = []
         for it in self.watch:
             if getattr(it, "_offline", False):
@@ -1261,10 +1297,14 @@ class LiveDebugMainWindow(QWidget):
         self._stop_polling()
         self._exit_replay(hide_bar=True)
         tgt = dict(snapshot.get("target") or {})
+        snap_probe = normalize_probe_id(tgt.get("probe", ""), mock=bool(tgt.get("mock", False)))
+        snap_pt = str(tgt.get("probe_target", "") or "").strip()
         need_reconn = (
             self.backend is not None
             and (
-                bool(tgt.get("mock", False)) != isinstance(self.backend, MockBackend)
+                (snap_probe == "mock") != isinstance(self.backend, MockBackend)
+                or snap_probe != self.probe_type
+                or snap_pt != self.probe_target
                 or self._norm_elf_key(str(tgt.get("elf", ""))) != self._norm_elf_key(self.elf_path)
                 or str(tgt.get("device", "")) != self.device_name
             )
@@ -1288,7 +1328,9 @@ class LiveDebugMainWindow(QWidget):
             "device": str(tgt.get("device", "STM32F407IG")),
             "speed": int(tgt.get("speed", 4000)),
             "poll_ms": float(tgt.get("poll_ms", 4.0)),
-            "mock": bool(tgt.get("mock", False)),
+            "mock": (snap_probe == "mock"),
+            "probe": snap_probe,
+            "probe_target": snap_pt,
         }
         if "auto_reload_elf" in tgt:
             target_st["auto_reload_elf"] = bool(tgt["auto_reload_elf"])
@@ -1665,14 +1707,25 @@ class LiveDebugMainWindow(QWidget):
 
             if not self.elf_path:
                 raise ValueError("请先在目标配置中选择 ELF 文件或开启 Mock")
-            backend = JLinkBackend(device=self.device_name, speed_khz=self.speed_khz, tif="SWD")
-            self._log(f"连接 {backend.device} ({self.speed_khz} kHz)…", "info")
+            backend = create_probe_backend(
+                probe_type=self.probe_type,
+                device=self.device_name,
+                speed_khz=self.speed_khz,
+                probe_target=self.probe_target,
+            )
+            ptag = getattr(backend, "probe_tag", probe_display_name(self.probe_type, short=True))
+            self._log(f"通过 {ptag} 连接 {self.device_name} ({self.speed_khz} kHz)…", "info")
             if not backend.connect(mode=mode):
                 raise RuntimeError("连接失败")
+            ptag = getattr(backend, "probe_tag", ptag)
             self.backend = backend
             kind = "Reset" if mode == "download" else "Attach"
             self._paused = bool(backend.is_halted()) if hasattr(backend, "is_halted") else False
-            self._status_text = "MCU 已暂停 (Halt)" if self._paused else f"已连接 · {kind}"
+            self._status_text = (
+                "MCU 已暂停 (Halt)"
+                if self._paused
+                else (f"已连接 · {kind}" if self.probe_type == "jlink" else f"已连接 · {ptag} · {kind}")
+            )
             self.conn_btn.setObjectName("connected")
             self.conn_btn.setText("断开")
             self.conn_btn.style().unpolish(self.conn_btn)
@@ -1683,7 +1736,7 @@ class LiveDebugMainWindow(QWidget):
             self.diag_btn.setEnabled(True)
             self._sync_pause_btn()
             self._update_status_bar()
-            self._log(f"J-Link 已连接 ({backend.probe_info}, {kind})", "ok")
+            self._log(f"{ptag} 已连接 ({backend.probe_info}, {kind})", "ok")
             self._load_symbols_from_backend()
             self._start_dwarf_loader(self.elf_path)
         except Exception as exc:  # noqa: BLE001
@@ -3019,7 +3072,7 @@ class LiveDebugMainWindow(QWidget):
 
     def _open_fault_diagnosis(self) -> None:
         if not self._backend_connected():
-            show_message_box(self, "information", "提示", "请先连接 J-Link 或 Mock 后台再执行故障诊断。")
+            show_message_box(self, "information", "提示", "请先连接调试探针或 Mock 后台再执行故障诊断。")
             return
         try:
             report = self.diagnose_fault()
@@ -3527,12 +3580,12 @@ class LiveDebugMainWindow(QWidget):
                     pacing_ready = False
                     if swd_err_streak >= 10 and not swd_err_warned:
                         swd_err_warned = True
-                        self._queue.put((
-                            "log",
-                            run_id,
-                            "SWD 连续读取失败（若探针提示内存不足，请拔插 J-Link USB 重启探针）",
-                            "error",
-                        ))
+                        hint = (
+                            "SWD 连续读取失败（若 J-Link 提示内存不足，请拔插 USB 重启探针）"
+                            if is_jlink
+                            else f"{getattr(self.backend, 'probe_tag', 'SWD')} 连续读取失败，请检查连线或重新连接探针"
+                        )
+                        self._queue.put(("log", run_id, hint, "error"))
                     time.sleep(max(0.01, min(0.05, period)))
                     continue
                 snaps, c_snaps = self._unpack_regions(regions, blobs, root_names, child_names)
@@ -3555,7 +3608,13 @@ class LiveDebugMainWindow(QWidget):
                 if pacing_ready and not is_mock and (t_after - next_t) > period * 0.5:
                     skip_inc = max(1, int((t_after - next_t) // period))
                 n_blocks = len(regions) + dyn_rc
-                mode_tag = "Mock" if is_mock else f"SWD×{n_blocks}" + ("*" if dynamic_vars else "")
+                if is_mock:
+                    mode_tag = "Mock"
+                elif is_jlink:
+                    mode_tag = f"SWD×{n_blocks}" + ("*" if dynamic_vars else "")
+                else:
+                    ptag = getattr(self.backend, "probe_tag", "SWD")
+                    mode_tag = f"{ptag} · SWD×{n_blocks}" + ("*" if dynamic_vars else "")
                 self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
                 if not pacing_ready:
@@ -4047,7 +4106,9 @@ def main() -> None:
     parser.add_argument("project_pos", nargs="?", default="", help="Optional .livedebug project file")
     parser.add_argument("--project", default="", help=".livedebug project file path")
     parser.add_argument("--elf", default="", help="ELF/AXF path")
-    parser.add_argument("--device", default="STM32F407IG", help="J-Link device name")
+    parser.add_argument("--device", default="STM32F407IG", help="Target MCU device name")
+    parser.add_argument("--probe", default="", choices=["", *PROBE_ORDER], help="Debug probe backend")
+    parser.add_argument("--probe-target", default="", help="Probe serial, OpenOCD cfg override, or host:port")
     parser.add_argument("--theme", default="", choices=["", "light", "dark"],
                         help="startup theme override")
     args = parser.parse_args()
@@ -4066,6 +4127,8 @@ def main() -> None:
         device=args.device,
         theme_override=args.theme,
         project_path=proj_path,
+        probe=args.probe,
+        probe_target=args.probe_target,
     )
     win.show()
     sys.exit(app.exec())

@@ -4,7 +4,7 @@
 
 # LiveDebug
 
-**免改固件的 J-Link 实时变量调试、示波器波形与 GPU 加速 3D 姿态可视化桌面工具**
+**免改固件的多探针（J-Link / ST-Link / CMSIS-DAP / probe-rs / OpenOCD）实时变量调试、示波器波形与 GPU 加速 3D 姿态可视化桌面工具**
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PySide6](https://img.shields.io/badge/UI-PySide6%20M3%20Glass-41CD52?logo=qt&logoColor=white)](pyproject.toml)
@@ -68,7 +68,8 @@
 
 ### 5. 外观与工程配置
 - **ELF 自动监听热重载**：固件重编译后自动防抖（默认开启，可在目标弹窗或 `⚙ 设置 -> 采集与存储` 切换，也支持一键手动「重载」）在后台重新解析 `.symtab` 与 DWARF 布局，按变量名**无缝迁移动态观测地址与结构体/指针成员偏移**并保留历史波形与进制格式；已移除的符号自动标注「缺失」并停止读取脏地址，再次恢复时自动重新挂接。
-- **多工程 `.livedebug` 独立配置与连接模式**：点击顶栏目标胶囊或 `+` 菜单即可打开/保存便携式 `.livedebug` 工程文件及切换最近工程（以相对路径可移植保存 `.elf` / `.svd` / `.3mf` 关联、观测列表与进制格式、HUD 展开树、多窗口布局与采集参数，支持 `live-debug --project foo.livedebug` 或直接传入 `.livedebug` 文件启动）；连接模式支持 `Download & Reset`（连接并复位运行）与 `Attach`（不打断当前运行直接挂载读取）。
+- **多探针硬件支持（J-Link / ST-Link / CMSIS-DAP / probe-rs / OpenOCD / GDB Server）**：在顶栏目标弹窗一键切换 `SEGGER J-Link`、`CMSIS-DAP / DAPLink`、`ST-Link`、`probe-rs`、`OpenOCD`、`pyOCD` 或远程 `GDB Server (host:port)`，支持点击 **「扫描」** 自动识别已接入探针并填入序列号；其中 `ST-Link` 与 `CMSIS-DAP` 自动调度本机已装驱动（如 `pyocd`、系统或 STM32CubeIDE 内置 OpenOCD / `ST-LINK_gdbserver`、`probe-rs gdb`），支持无停机 `Attach` 实时采集、`Reset & Run / Halt` 与 Cortex-M HardFault 诊断。
+- **多工程 `.livedebug` 独立配置与连接模式**：点击顶栏目标胶囊或 `+` 菜单即可打开/保存便携式 `.livedebug` 工程文件及切换最近工程（以相对路径可移植保存 `.elf` / `.svd` / `.3mf`、探针驱动配置、观测列表与进制格式、HUD 展开树、多窗口布局与采集参数，支持 `live-debug --project foo.livedebug` 或直接传入 `.livedebug` 文件启动）；连接模式支持 `Download & Reset`（连接并复位运行）与 `Attach`（不打断当前运行直接挂载读取）。
 - **12 套精选主题与统一平滑动效**：深邃暮蓝、赛博霓虹、深灰青脉、代码极客、电光暗紫、暗林护眼、柔雾晴空、靛蓝仪表、水鸭青润、海空澄蓝、暖纸阅读、薰衣淡紫；主窗体、抽屉、变量胶囊与设置/索引/更新弹窗统一遵循平滑动效开关，毛玻璃背景随动态波形实时同步透视；设置面板修改主题或透明度后点击 **「应用 / 确定」** 统一生效，完全全新启动且切换 ELF 时自动清理旧工程观测状态。
 - **自动检查更新**：进入软件后在后台自动检查 `SUT-DTS/LiveDebug` 最新版本；已是最新版本时静默不弹窗，检测到更新时弹出交互窗口可选择「立即更新 / 暂不更新 / 跳过此版本」，也可在 `⚙ 设置 -> 采集与存储 -> 版本更新` 中随时手动检查。
 
@@ -79,7 +80,9 @@
 ### 环境依赖
 - Python `>= 3.9`（推荐 64 位）
 - 核心依赖：`PySide6>=6.5`、`numpy>=1.24`、`scipy>=1.10`、`pyelftools>=0.30`
-- 真机连接依赖：`pylink-square>=1.2.0` 及 SEGGER 官方 [J-Link Software Pack](https://www.segger.com/downloads/jlink/) 原生驱动
+- 真机连接依赖：
+  - **J-Link**：`pylink-square>=1.2.0` 及 SEGGER 官方 [J-Link Software Pack](https://www.segger.com/downloads/jlink/) 原生驱动
+  - **CMSIS-DAP / ST-Link / OpenOCD / probe-rs**：可选 `pyocd>=0.36`（`pip install ".[probes]"`）、本机或 STM32CubeIDE 内置的 `openocd` / `ST-LINK_gdbserver`、`probe-rs` CLI 或任意 `GDB Server`（支持 `host:port`）
 - *(仓库内 [live_debug/vendor/](live_debug/vendor) 已内置纯 Python 版 `pyelftools` 与 `pylink` 作为回退依赖，保留各自原始开源许可；但真机通信仍需系统安装 SEGGER 官方驱动提供 `.so` / `.dll`)*
 
 ### 各系统安装与运行方式
@@ -183,13 +186,16 @@ cd LiveDebug
 # 仅离线 Mock 体验：
 pip install -e .
 
-# 真机 J-Link + 完整功能推荐：
-pip install -e ".[jlink]"
+# 真机 J-Link + 多探针完整推荐：
+pip install -e ".[all]"
+
+# 仅加装 pyOCD 多探针支持 (CMSIS-DAP / ST-Link)：
+pip install -e ".[probes]"
 
 # 运行：
 live-debug
-# 或指定参数 / 打开 .livedebug 工程 / 不安装直接运行：
-live-debug --elf build/your_firmware.elf --device STM32F407IG --theme dark
+# 或指定参数 / 探针 / 打开 .livedebug 工程：
+live-debug --elf build/your_firmware.elf --device STM32F407IG --probe stlink --theme dark
 live-debug --project projects/motor.livedebug
 python3 main.py
 ```
@@ -280,6 +286,7 @@ LiveDebug/
 ├── live_debug/
 │   ├── core.py              # 主题预设、配置读写、DWARF 展开、历史缓冲、姿态矩阵 math
 │   ├── backend.py           # MockBackend 与 JLinkBackend 内存读写后端
+│   ├── probes.py            # 多探针抽象层：CMSIS-DAP / ST-Link / probe-rs / OpenOCD / pyOCD / GDB Server
 │   ├── elfsyms.py           # ELF 符号表、DWARF 类型布局与代码地址/源码行解析
 │   ├── fault.py             # Cortex-M HardFault 寄存器解码、栈帧分析与模拟故障场景
 │   ├── svd.py               # CMSIS-SVD XML 解析器、位域 RMW 编解码与 Mock 外设模型

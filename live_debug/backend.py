@@ -1048,6 +1048,14 @@ class MockBackend:
     def connected(self) -> bool:
         return self._connected
 
+    @property
+    def probe_info(self) -> str:
+        return "内置仿真"
+
+    @property
+    def probe_tag(self) -> str:
+        return "Mock"
+
     def connect(self, mode: str = "attach") -> bool:
         self._connected = True
         self._halted = False
@@ -1370,10 +1378,17 @@ class MockBackend:
 class JLinkBackend:
     """J-Link backend supporting coalesced SWD block reads and native JLINK_HSS."""
 
-    def __init__(self, device: str = "STM32F407IG", speed_khz: int = 4000, tif: str = "SWD") -> None:
+    def __init__(
+        self,
+        device: str = "STM32F407IG",
+        speed_khz: int = 4000,
+        tif: str = "SWD",
+        probe_target: str = "",
+    ) -> None:
         self.device = device
         self.speed_khz = speed_khz
         self.tif = tif
+        self.probe_target = str(probe_target or "").strip()
         self._jlink = None
         self._connected = False
         self._probe = ""
@@ -1399,6 +1414,10 @@ class JLinkBackend:
     @property
     def probe_info(self) -> str:
         return self._probe
+
+    @property
+    def probe_tag(self) -> str:
+        return "J-Link"
 
     @property
     def hss_active(self) -> bool:
@@ -1467,7 +1486,13 @@ class JLinkBackend:
         with self._io_lock:
             self._jlink = _open_pylink_instance(pylink)
             try:
-                self._jlink.open()
+                pt = self.probe_target.strip()
+                if pt and pt.isdigit():
+                    self._jlink.open(serial_no=int(pt))
+                elif pt and ":" in pt:
+                    self._jlink.open(ip_addr=pt)
+                else:
+                    self._jlink.open()
             except Exception as exc:
                 self._jlink = None
                 raise RuntimeError(
