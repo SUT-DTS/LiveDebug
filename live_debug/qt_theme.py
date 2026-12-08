@@ -99,12 +99,17 @@ def show_message_box(parent: QWidget | None, kind: str, title: str, text: str) -
     box.setIcon(icon_map.get(kind, QMessageBox.Information))
     box.setTextFormat(Qt.PlainText)
     box.setText(text)
-    box.setMinimumWidth(440)
+    box.setMinimumWidth(460)
     lbl = box.findChild(QLabel, "qt_msgbox_label")
     if lbl is not None:
         lbl.setWordWrap(True)
-        lbl.setMinimumWidth(380)
-        lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        lbl.setMinimumWidth(420)
+        lbl.setMaximumWidth(560)
+        lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.MinimumExpanding)
+    box.setStyleSheet(
+        box.styleSheet()
+        + "\nQLabel#qt_msgbox_label { min-width: 420px; max-width: 560px; }"
+    )
     box.adjustSize()
     return box.exec()
 

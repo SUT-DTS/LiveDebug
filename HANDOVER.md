@@ -83,7 +83,7 @@
 
 ## 3. 代码库全貌与近期已修改文件清单
 
-目前 `live_debug/` 与 `tests/` 合计 **37,838 行 Python 代码**（核心包 **30,399** 行 + 测试 **7,439** 行）。
+目前 `live_debug/` 与 `tests/` 合计 **38,096 行 Python 代码**（核心包 **30,536** 行 + 测试 **7,560** 行）。
 
 ### 3.1 核心包模块地图（`live_debug/`）
 
@@ -91,12 +91,12 @@
 | :--- | :---: | :--- |
 | [core.py](live_debug/core.py) | 3039 | 主题预设与配置持久化（`cfg_version=7`、`AppData`/`XDG` 兼容、含 `default_probe`/`default_probe_target`/`recent_svds`/`recent_projects`/`auto_reload_elf`）；DWARF 展开 `children_of`/`resolve_var` 与共用精炼 `refine_vars_with_dwarf`；`WatchItem`（含 `_offline`/`_missing_sym` 标记、环形+归档+金字塔+`set_display_format`）；`decimate_watch_item`；时光机历史查找 `values_at`/`watch_time_bounds`/`trail_points_at`；A/B 统计与 8 模型拟合；CSV 导出/导入与 `.livedebug` 便携工程读写 `save_project_file`/`load_project_file` |
 | [backend.py](live_debug/backend.py) | 1949 | `Var`、`resolve_pointer_var_addr`（动态防野指针）、`apply_bitfield_write`（RMW 安全写入）、`format_var_values`/`parse_formatted_value`（Dec/Hex/Bin/ASCII/Enum/Q15..Q31）；`ReadRegion`/`coalesce_read_regions`；`MockBackend`（含 `demo_ptr`/`demo_state`/`demo_flags`/`demo_q15`、`trigger_mock_fault`/`reset_core` 与 `_seed_demo_peripherals()` 模拟 `RCC`/`GPIOA`/`TIM1`/`USART1`）与 Windows/Linux `JLinkBackend`（HSS + SWD + MMIO 边界保护 + 序列号/IP 指定 + STM32 封装后缀自动归一化/连接失败自动释放 USB 句柄 + `halt_core`/`resume_core`/`reset_core`/`read_fault_context`） |
-| [probes.py](live_debug/probes.py) | 2501 | `#26` 多探针抽象与扩展层：`PROBE_DEFS` / `normalize_probe_id` / `create_probe_backend` / `discover_connected_probes`（融合 `pyocd`、`probe-rs list`、`ST-LINK_gdbserver -q` 与 Linux USB sysfs）；`OpenOCDTclClient` + `OpenOCDBackend`（CubeIDE/系统 OpenOCD 自动发现、`read_memory` 批量采集及 0.11 `mdw`/`mdb` 回退、`host:6666` 直连）；`GdbRspClient`（`QStartNoAckMode`、RLE、`target.xml`+`xi:include`、`X`/`M`、`qRcmd`）+ `GdbServerBackend` / `ProbeRsBackend` / `STLinkGdbServerBackend` / `PyOCDBackend` / `MultiProbeRouterBackend` 与 Cortex-M `_CoreDebugMixin` |
+| [probes.py](live_debug/probes.py) | 2619 | `#26` 多探针抽象与扩展层：`PROBE_DEFS` / `normalize_probe_id` / `create_probe_backend` / `discover_connected_probes`（融合 `pyocd`、`probe-rs list`、`ST-LINK_gdbserver -q` 与 Linux USB sysfs）；`_PipeTailDrainer` 持续管道排水防子进程 `pipe_write` 阻塞；`OpenOCDTclClient` + `OpenOCDBackend`（CubeIDE/系统 OpenOCD 自动发现、`read_memory` 批量采集及 0.11 `mdw`/`mdb` 回退、`host:6666` 直连与断线自动重连）；`GdbRspClient`（`QStartNoAckMode`、RLE、`target.xml`+`xi:include`、`X`/`M`、`qRcmd`）+ `GdbServerBackend` / `ProbeRsBackend` / `STLinkGdbServerBackend` / `PyOCDBackend` / `MultiProbeRouterBackend` 与 Cortex-M `_CoreDebugMixin` |
 | [elfsyms.py](live_debug/elfsyms.py) | 657 | `Symbol`、`TypeNode`、`CodeLocation`、`CodeResolver`、`list_symbols`、`load_dwarf_types`（含 `(cu, die)` 环保护指针、DWARF2–5 Bitfield 与 Enum 提取）、`load_code_resolver`/`resolve_code_addresses`（`SHF_EXECINSTR` + Thumb 位掩码 + DWARF2–5 行号）、`infer_dtype` |
 | [fault.py](live_debug/fault.py) | 520 | `#15` Cortex-M HardFault 一键诊断核心：`MOCK_FAULT_SCENARIOS`、`FaultFinding`、`FaultReport`、`analyze_fault_snapshot()`、`format_fault_report()`，解码 `HFSR`/`MMFSR`/`BFSR`/`UFSR`、`MMFAR`/`BFAR` 地址区段与邻近变量匹配、堆叠 `PC`/`LR` 及栈回溯候选地址源码定位 |
 | [svd.py](live_debug/svd.py) | 881 | 标准 CMSIS-SVD XML 解析器（`SvdDevice`/`SvdPeripheral`/`SvdRegister`/`SvdField`/`parse_svd_xml`/`load_svd_file`，支持 `derivedFrom`、`<dim>` 数组与簇、3 种位域语法、`readAction` 与枚举解码）、`discover_svd_files` 本机 STM32CubeIDE/Ozone 自动发现（跳过 `<256B` 内核占位符、按最近使用与芯片型号排序）、位域 RMW 编解码及内置 `build_mock_svd_device()` |
 | [mesh3mf.py](live_debug/mesh3mf.py) | 423 | 3MF/STL 解析、`O(N)` 顶点聚类抽稀、`.npz` 磁盘缓存 |
-| [qt_app.py](live_debug/qt_app.py) | 4134 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、位域/多进制写入、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
+| [qt_app.py](live_debug/qt_app.py) | 4148 | `LiveDebugMainWindow` 主控台：动态指针合并读 `_poll_dynamic_vars`、有界日志缓存/队列背压与 `_drain_queue` 时间片排空、全新启动/切换 ELF 隔离、采集状态机、窗口编号复用、暂停/停止自适应弹收矢量回放栏、全树 `repolish_widget_tree` 同步、`#18` 历史路由、`#16` SVD/Memory 组件与内存跳转、`#17` 离线 CSV 导入/`--project`/`.livedebug` 工程管理及 ELF 自动热重载、`#15` `复位 ▾`/`故障诊断`、`#26` 多探针 `create_probe_backend` 调度与 `--probe`/`--probe-target` CLI |
 | [qt_workspace.py](live_debug/qt_workspace.py) | 1195 | `WorkspaceStage`（`WA_OpaquePaintEvent=True`、主题签名全同步 `backdrop_sig`、无残影 `_SnapPreviewOverlay`/`_TopSnapBar`、`_geom_anim_active`/`_bulk_anim_active` 快照过渡调度）与 `WorkspaceSubWindow`（壳体保持非不透明及分离时即时 `_restack_overlays()` 防止标题栏/边距残影） |
 | [qt_wave.py](live_debug/qt_wave.py) | 2712 | `WaveView`、`WaveCanvasWidget`、OpenGL `_GLWaveRenderer`；1–4 联动子图、归一化、A/B 双标尺、时光机紫色 `⏱` 游标/`Alt+左键`拖放与中键菜单启动回放、动画过渡复用缓存帧 `paint_cached_canvas_frame` 与拟合/频谱叠加 |
 | [qt_plots.py](live_debug/qt_plots.py) | 1418 | `XYPlotView`（含时光机回放游标高亮与时间戳读数）、`FFTView`、`compute_fft_spectrum`、`extract_significant_peaks`、`compute_fft_auto_range` |
@@ -104,7 +104,7 @@
 | [qt_mem_svd.py](live_debug/qt_mem_svd.py) | 1160 | `#16` 工作区组件：`SvdPeripheralView`（SVD 下拉自动发现/最近记录/导入、双行自适应工具栏、外设筛选、MMIO 逐寄存器安全读与 `WO`/`readAction` 跳过、1-bit 翻转/枚举/RMW 写入与差异高亮、跳转内存）与 `MemoryHexView`（双行工具栏、`8/16/32-bit` LE、`128B–4KB` 分页、符号/`*ptr` 跳转、ASCII 列、delta 高亮、双击写回与 `.bin`/`.txt` 导出） |
 | [qt_hud.py](live_debug/qt_hud.py) | 1197 | `HudWatchOverlay` 悬浮观察胶囊（多级指针/结构体展开、`expanded_names`/`refresh_expanded_children`、缺失符号提示、`retainSizeWhenHidden` 防遮挡行内写入、底栏「导入/导出」入口、右键格式/枚举/3D 绑定/内存跳转、单驱动折叠动画） |
 | [qt_dialogs.py](live_debug/qt_dialogs.py) | 3291 | `TargetPopover`（含 `#26` 多探针下拉选择/序列号地址、`扫描` 自动识别探针、`mock_chk` 双向同步，以及 `.livedebug` 工程档案、最近工程与 ELF 热重载）、`SymbolPaletteDialog`、`HistoryDialog`、`SettingsDialog`、`CurveFitDialog`、`IntervalSpectrumDialog`、`FaultDiagnosisDialog`、`UpdateDialog` |
-| [qt_theme.py](live_debug/qt_theme.py) | 2250 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、全链路 `_FROST_EPOCH`/同窗零递归安全 `_fast_copy_canvas_backdrop`（直接合成非画布子窗及侧栏而不触发 `grab()`）、`make_pause_icon`/`make_play_icon`/`make_step_icon`、LRU 底图缓存与 `paint_cached_canvas_frame`、`weakref` 生命周期安全事件过滤 |
+| [qt_theme.py](live_debug/qt_theme.py) | 2255 | `build_qss`、M3 `QPalette`、`FrostedMenu`、`RightDrawerController`、`BackdropRefreshWatcher`、全链路 `_FROST_EPOCH`/同窗零递归安全 `_fast_copy_canvas_backdrop`（直接合成非画布子窗及侧栏而不触发 `grab()`）、自动换行防裁切 `show_message_box`、`make_pause_icon`/`make_play_icon`/`make_step_icon`、LRU 底图缓存与 `paint_cached_canvas_frame`、`weakref` 生命周期安全事件过滤 |
 | [updater.py](live_debug/updater.py) | 509 | GitHub Release/Commit 更新检测、Git/源码包自动升级、`git` 旧组织地址自动迁移与限流降级 |
 | [app.py](live_debug/app.py) | 76 | `LiveDebugApp` 兼容导出与 `main()` 入口封装 |
 | [filedialog_theme.py](live_debug/filedialog_theme.py) | 289 | 历史 Tk 风格化文件对话框（保留兼容；Qt 端统一使用 `ask_open_file` / `ask_save_file`） |
@@ -119,7 +119,7 @@
 | [test_dwarf.py](tests/test_dwarf.py) | 100 | DWARF 类型解析与结构体成员推导 |
 | [test_filedialog.py](tests/test_filedialog.py) | 22 | 历史文件对话框基础校验 |
 | [test_mesh3mf.py](tests/test_mesh3mf.py) | 129 | 3MF 解析与顶点聚类抽稀、缓存逻辑 |
-| [test_multiprobes.py](tests/test_multiprobes.py) | 942 | `#26` 多探针识别归一化/脚本映射、OpenOCD Tcl 0.12 批量与 0.11 `mdw`/`mdb` 回退、`GdbRspClient`（`NoAck`/RLE/`target.xml`+`xi:include`/`M` 写入/CoreDebug）、`PyOCDBackend`、`ProbeRsBackend`、路由失效转移及主窗实时采集与工程恢复 |
+| [test_multiprobes.py](tests/test_multiprobes.py) | 1063 | `#26` 多探针识别归一化/脚本映射、OpenOCD Tcl 0.12 批量与 0.11 `mdw`/`mdb` 回退、`GdbRspClient`（`NoAck`/RLE/`target.xml`+`xi:include`/`M` 写入/CoreDebug）、`PyOCDBackend`、`ProbeRsBackend`、路由失效转移、子进程管道排水/超时恢复、有界日志/队列防卡死及主窗实时采集与工程恢复 |
 | [test_pose.py](tests/test_pose.py) | 84 | 欧拉角/四元数矩阵转换与姿态绑定 |
 | [test_project_and_elf_reload.py](tests/test_project_and_elf_reload.py) | 409 | `#17` 真实 GCC DWARF-4 ELF 防抖自动热重载（地址搬迁、结构体成员偏移变化、缺失符号停止读取、恢复重新挂接）与 `.livedebug` 相对路径移植/Profile 切换集成测试 |
 | [test_reset_and_hardfault.py](tests/test_reset_and_hardfault.py) | 378 | `#15` 真实 GCC DWARF-4/DWARF-5 ELF 代码行号解析（含 Thumb 位掩码）、J-Link `Reset & Run`/`Reset & Halt`、`read_fault_context` 栈帧展开与健康自动恢复、全异常位解码、STM32 型号后缀归一化及失败释放 USB 句柄回归验证 |
@@ -149,7 +149,8 @@
 13. `07d7632` / `2fb598e`：完整交付 **`#17`（CSV 离线导入与全视图时光机回放 + ELF 自动防抖热重载 + 便携 `.livedebug` 多工程配置）**，支持重编译后自动迁移动态观测地址/DWARF 子成员、跨目录相对路径工程分享与 `--project` 启动恢复
 14. `0bde58d`：完成 **`#15`（MCU Reset Run/Halt + ARM Cortex-M HardFault 一键诊断与 ELF/DWARF 源码定位）**，并根治关闭主窗缺少 `WA_DeleteOnClose` 时后台采集线程触发 Python GC 跨线程析构 C++ `QWidget` 导致的 `SIGSEGV` 竞态问题
 15. `6d02d14`：修复 `TargetPopover` 预置型号与 SEGGER 芯片库命名不匹配问题（`STM32H723VG`/`STM32H743VI`），并在 `JLinkBackend` 增加 STM32 封装后缀自动归一化及连接失败时自动释放 USB 句柄，避免反复报错锁定探针
-16. 本轮提交：完成 **`#26` 多探针扩展（`CMSIS-DAP` / `ST-Link` / `probe-rs` / `OpenOCD` / `pyOCD` / `GDB Server`）**，新增 [probes.py](live_debug/probes.py) 与 `TargetPopover` 探针切换/自动扫描界面，并通过本地真实 TCP OpenOCD/GDB 服务集成验证全链路 Attach 采样、Reset 与 HardFault 诊断
+16. `62a3c98`：完成 **`#26` 多探针扩展（`CMSIS-DAP` / `ST-Link` / `probe-rs` / `OpenOCD` / `pyOCD` / `GDB Server`）**，新增 [probes.py](live_debug/probes.py) 与 `TargetPopover` 探针切换/自动扫描界面，并通过本地真实 TCP OpenOCD/GDB 服务集成验证全链路 Attach 采样、Reset 与 HardFault 诊断
+17. 本轮提交：修复长期运行 OpenOCD / GDB 子进程因 `stdout` 管道 64 KB 写满触发内核 `pipe_write` 阻塞卡死与 Tcl/GDB 超时脏流级联阻塞问题；同步限制日志块上限 (`1500`)、`250 Hz` 定时器与时间片排空防高刷 UI 假死，并修复错误弹窗换行裁切
 
 ---
 
@@ -234,7 +235,7 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **111 项** 自动化测试通过（`Ran 111 tests in 84.929s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
+- 最近一次实测已确认全部 **113 项** 自动化测试通过（`Ran 113 tests in 87.375s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑 26 项关键并发/生命周期集成测试全数通过）；另在 `DISPLAY=:1` 开启 `QT_FATAL_WARNINGS=1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗实时验证（`BFAR=0x40023800`、`Stacked PC`/`LR` 符号行号解析及三标签页毛玻璃渲染完整，0 警告）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
 1. **真实硬件端到端联调**：J-Link（`ReadMemEx` 合并读、`JLINK_HSS_*` 硬件采样退回路径）、ST-Link / CMSIS-DAP / OpenOCD / probe-rs（多探针真机 Attach 实时采样、`halt_core()` / `resume_core()` / `reset_core()` / `read_fault_context()`）、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import glob
 import os
@@ -745,6 +746,44 @@ class _CoreDebugMixin:
 # OpenOCD Tcl RPC Client & Backend
 # ---------------------------------------------------------------------------
 
+class _PipeTailDrainer:
+    """Continuously drain child stdout/stderr pipe into a bounded ring so child never blocks on pipe_write."""
+
+    def __init__(self, stream, maxlen: int = 80) -> None:
+        self._stream = stream
+        self._lines: deque[str] = deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        if stream is not None:
+            threading.Thread(target=self._run, daemon=True).start()
+        else:
+            self._done.set()
+
+    def _run(self) -> None:
+        stream = self._stream
+        try:
+            for line in iter(stream.readline, ""):
+                s = line.rstrip("\r\n")
+                if s:
+                    with self._lock:
+                        self._lines.append(s)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._done.set()
+
+    def tail_text(self, limit: int = 24, wait_s: float = 0.0) -> str:
+        if wait_s > 0.0:
+            self._done.wait(timeout=wait_s)
+        with self._lock:
+            items = list(self._lines)[-max(1, limit) :]
+        return "\n".join(items)
+
+
 class OpenOCDTclClient:
     """Thread-safe persistent client for OpenOCD ``tcl_port`` (``0x1a`` framed)."""
 
@@ -805,6 +844,8 @@ class OpenOCDTclClient:
                         raise ConnectionError("OpenOCD 关闭了 Tcl 连接")
                     self._rx_buf.extend(chunk)
             except Exception:
+                # Close dirty TCP stream immediately on timeout/error so future commands never desync
+                self.close()
                 raise
 
     def eval_checked(self, tcl_cmd: str) -> str:
@@ -889,7 +930,9 @@ class OpenOCDBackend(_CoreDebugMixin):
         self._probe = ""
         self._io_lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
+        self._drainer: _PipeTailDrainer | None = None
         self._tcl: OpenOCDTclClient | None = None
+        self._tcl_endpoint: tuple[str, int] | None = None
         self._target_obj = ""
         self._has_read_memory_obj = False
         self._has_read_memory_top = False
@@ -986,14 +1029,31 @@ class OpenOCDBackend(_CoreDebugMixin):
                 self._has_get_reg = False
 
     def _connect_endpoint(self, host: str, port: int, mode: str) -> bool:
-        cli = OpenOCDTclClient(host, port, timeout=3.0)
+        cli = OpenOCDTclClient(host, port, timeout=2.5)
         cli.connect()
         self._tcl = cli
+        self._tcl_endpoint = (host, int(port))
         self._detect_tcl_capabilities()
         if mode == "download":
             cli.eval_capture("reset run")
         self._connected = True
         return True
+
+    def _ensure_tcl(self) -> OpenOCDTclClient:
+        if self._proc is not None and self._proc.poll() is not None:
+            tail = self._drainer.tail_text(limit=8, wait_s=0.1) if self._drainer is not None else ""
+            raise ConnectionError(
+                f"OpenOCD 进程已退出 (code={self._proc.returncode})"
+                + (f": {tail}" if tail else "")
+            )
+        if self._tcl is not None and self._tcl.connected:
+            return self._tcl
+        if self._tcl_endpoint is not None and self._connected:
+            cli = OpenOCDTclClient(self._tcl_endpoint[0], self._tcl_endpoint[1], timeout=2.5)
+            cli.connect()
+            self._tcl = cli
+            return cli
+        raise RuntimeError("OpenOCD 未连接")
 
     def connect(self, mode: str = "attach") -> bool:
         with self._io_lock:
@@ -1063,12 +1123,14 @@ class OpenOCDBackend(_CoreDebugMixin):
                         creationflags=_subprocess_creationflags(),
                     )
                     self._proc = proc
-                    deadline = time.monotonic() + 5.0
+                    # Continuously drain stdout/stderr from startup through shutdown to prevent 64KB pipe deadlock
+                    self._drainer = _PipeTailDrainer(proc.stdout, maxlen=80)
+                    deadline = time.monotonic() + 7.0
                     cli: OpenOCDTclClient | None = None
                     while time.monotonic() < deadline:
                         if proc.poll() is not None:
-                            out_txt = (proc.stdout.read() if proc.stdout else "") or ""
-                            raise RuntimeError(out_txt.strip() or f"OpenOCD 退出码 {proc.returncode}")
+                            out_txt = self._drainer.tail_text(limit=24, wait_s=0.15)
+                            raise RuntimeError(out_txt or f"OpenOCD 退出码 {proc.returncode}")
                         try:
                             c = OpenOCDTclClient("127.0.0.1", tcl_port, timeout=2.5)
                             c.connect()
@@ -1077,8 +1139,13 @@ class OpenOCDBackend(_CoreDebugMixin):
                         except OSError:
                             time.sleep(0.05)
                     if cli is None:
-                        raise RuntimeError("等待 OpenOCD Tcl 端口响应超时")
+                        tail_txt = self._drainer.tail_text(limit=16, wait_s=0.05)
+                        raise RuntimeError(
+                            "等待 OpenOCD Tcl 端口响应超时"
+                            + (f"\nOpenOCD 输出:\n{tail_txt}" if tail_txt else "")
+                        )
                     self._tcl = cli
+                    self._tcl_endpoint = ("127.0.0.1", tcl_port)
                     self._detect_tcl_capabilities()
                     if mode == "download":
                         cli.eval_capture("reset run")
@@ -1101,6 +1168,7 @@ class OpenOCDBackend(_CoreDebugMixin):
     def disconnect(self) -> None:
         with self._io_lock:
             self._connected = False
+            self._tcl_endpoint = None
             cli = self._tcl
             self._tcl = None
             if cli is not None:
@@ -1112,6 +1180,8 @@ class OpenOCDBackend(_CoreDebugMixin):
                 cli.close()
             proc = self._proc
             self._proc = None
+            drainer = self._drainer
+            self._drainer = None
             if proc is not None:
                 try:
                     if proc.poll() is None:
@@ -1126,7 +1196,7 @@ class OpenOCDBackend(_CoreDebugMixin):
                             proc.wait(timeout=0.5)
                         except Exception:  # noqa: BLE001
                             pass
-                if proc.stdout is not None:
+                if drainer is None and proc.stdout is not None:
                     try:
                         proc.stdout.close()
                     except Exception:  # noqa: BLE001
@@ -1172,17 +1242,20 @@ class OpenOCDBackend(_CoreDebugMixin):
 
     def read(self, addr: int, size: int) -> bytes:
         with self._io_lock:
-            if not self._connected or self._tcl is None:
+            if not self._connected:
                 raise RuntimeError("OpenOCD 未连接")
+            self._tcl = self._ensure_tcl()
             return self._read_exact(addr, size)
 
     def read_regions(self, regions: Sequence[ReadRegion]) -> dict[int, bytes]:
         """Batch OpenOCD RAM region reads cleanly in a single Tcl round-trip when possible."""
         with self._io_lock:
-            if not self._connected or self._tcl is None:
+            if not self._connected:
                 raise RuntimeError("OpenOCD 未连接")
             if not regions:
                 return {}
+            tcl = self._ensure_tcl()
+            self._tcl = tcl
             # Fast single-roundtrip Tcl batch when read_memory is available and all blocks are word-aligned RAM
             if (self._has_read_memory_obj and self._target_obj) or self._has_read_memory_top:
                 prefix = f"{self._target_obj} read_memory" if (self._has_read_memory_obj and self._target_obj) else "read_memory"
@@ -1197,7 +1270,7 @@ class OpenOCDBackend(_CoreDebugMixin):
                         parts.append(f'lappend _out [join [{prefix} 0x{a0:X} 32 {nw}] ","]')
                     script = 'set _out [list]; ' + "; ".join(parts) + '; join $_out "|"'
                     try:
-                        res_str = self._tcl.eval_checked(script)
+                        res_str = tcl.eval_checked(script)
                         chunks = res_str.split("|")
                         if len(chunks) == len(spans):
                             out: dict[int, bytes] = {}
@@ -1205,14 +1278,18 @@ class OpenOCDBackend(_CoreDebugMixin):
                                 raw = _parse_openocd_read_memory_list(ch.replace(",", " "), 32)
                                 out[id(r)] = raw[off : off + int(r.size)]
                             return out
+                    except (TimeoutError, ConnectionError, OSError):
+                        # Never cascade a dead/stalled transport into N sequential per-region timeouts
+                        raise
                     except Exception:  # noqa: BLE001
                         pass
             return {id(r): self._read_exact(r.addr, r.size) for r in regions}
 
     def write(self, addr: int, data: bytes) -> None:
         with self._io_lock:
-            if not self._connected or self._tcl is None:
+            if not self._connected:
                 raise RuntimeError("OpenOCD 未连接")
+            self._tcl = self._ensure_tcl()
             if not data:
                 return
             tgt = f"{self._target_obj} " if self._target_obj else ""
@@ -1521,14 +1598,19 @@ class GdbRspClient:
             if s is None:
                 raise ConnectionError("GDB RSP 未连接")
             pkt = _gdb_encode_packet(payload)
-            for _attempt in range(3):
-                s.sendall(pkt)
-                if not expect_reply:
-                    return b""
-                try:
-                    return self._recv_packet()
-                except _GdbNackError:
-                    continue
+            try:
+                for _attempt in range(3):
+                    s.sendall(pkt)
+                    if not expect_reply:
+                        return b""
+                    try:
+                        return self._recv_packet()
+                    except _GdbNackError:
+                        continue
+            except Exception:
+                self.close()
+                raise
+            self.close()
             raise RuntimeError("GDB RSP 传输校验连续失败 (NACK)")
 
     def command(self, payload: str) -> str:
@@ -1642,21 +1724,25 @@ class GdbRspClient:
             if s is None:
                 raise ConnectionError("GDB RSP 未连接")
             pkt = _gdb_encode_packet(f"qRcmd,{hex_cmd}")
-            s.sendall(pkt)
-            lines: list[str] = []
-            while True:
-                raw = self._recv_packet().decode("latin-1")
-                if raw in ("OK", ""):
+            try:
+                s.sendall(pkt)
+                lines: list[str] = []
+                while True:
+                    raw = self._recv_packet().decode("latin-1")
+                    if raw in ("OK", ""):
+                        return "".join(lines)
+                    if raw.startswith("O") and len(raw) >= 3:
+                        try:
+                            lines.append(bytes.fromhex(raw[1:]).decode("utf-8", errors="replace"))
+                        except ValueError:
+                            lines.append(raw[1:])
+                        continue
+                    if raw.startswith("E"):
+                        raise RuntimeError(f"monitor `{cmd}` 失败: {raw}")
                     return "".join(lines)
-                if raw.startswith("O") and len(raw) >= 3:
-                    try:
-                        lines.append(bytes.fromhex(raw[1:]).decode("utf-8", errors="replace"))
-                    except ValueError:
-                        lines.append(raw[1:])
-                    continue
-                if raw.startswith("E"):
-                    raise RuntimeError(f"monitor `{cmd}` 失败: {raw}")
-                return "".join(lines)
+            except (TimeoutError, ConnectionError, OSError):
+                self.close()
+                raise
 
     def read_registers(self) -> dict[str, int]:
         """Read ARM Cortex-M registers via target XML ``p`` packets or standard ``g`` packet."""
@@ -1722,7 +1808,9 @@ class GdbServerBackend(_CoreDebugMixin):
         self._probe = ""
         self._io_lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
+        self._drainer: _PipeTailDrainer | None = None
         self._gdb: GdbRspClient | None = None
+        self._gdb_endpoint: tuple[str, int] | None = None
 
     @property
     def connected(self) -> bool:
@@ -1741,6 +1829,22 @@ class GdbServerBackend(_CoreDebugMixin):
         _ = port
         return None
 
+    def _ensure_gdb(self) -> GdbRspClient:
+        if self._proc is not None and self._proc.poll() is not None:
+            tail = self._drainer.tail_text(limit=8, wait_s=0.1) if self._drainer is not None else ""
+            raise ConnectionError(
+                f"{self._probe_tag} 进程已退出 (code={self._proc.returncode})"
+                + (f": {tail}" if tail else "")
+            )
+        if self._gdb is not None and self._gdb.connected:
+            return self._gdb
+        if self._gdb_endpoint is not None and self._connected:
+            cli = GdbRspClient(self._gdb_endpoint[0], self._gdb_endpoint[1], timeout=2.5)
+            cli.connect()
+            self._gdb = cli
+            return cli
+        raise RuntimeError(f"{self._probe_tag} 未连接")
+
     def connect(self, mode: str = "attach") -> bool:
         with self._io_lock:
             ep = _parse_host_port(self.probe_target, default_host="127.0.0.1", default_port=self._default_port)
@@ -1750,6 +1854,7 @@ class GdbServerBackend(_CoreDebugMixin):
                 try:
                     cli.connect()
                     self._gdb = cli
+                    self._gdb_endpoint = (host, int(port))
                     self._connected = True
                     if mode == "download":
                         self.reset_core(halt=False)
@@ -1770,6 +1875,7 @@ class GdbServerBackend(_CoreDebugMixin):
                 try:
                     cli.connect()
                     self._gdb = cli
+                    self._gdb_endpoint = ("127.0.0.1", self._default_port)
                     self._connected = True
                     if mode == "download":
                         self.reset_core(halt=False)
@@ -1795,12 +1901,13 @@ class GdbServerBackend(_CoreDebugMixin):
                     creationflags=_subprocess_creationflags(),
                 )
                 self._proc = proc
-                deadline = time.monotonic() + 6.0
+                self._drainer = _PipeTailDrainer(proc.stdout, maxlen=80)
+                deadline = time.monotonic() + 7.0
                 cli = None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
-                        out_txt = (proc.stdout.read() if proc.stdout else "") or ""
-                        raise RuntimeError(out_txt.strip() or f"{self._probe_tag} 退出码 {proc.returncode}")
+                        out_txt = self._drainer.tail_text(limit=24, wait_s=0.15)
+                        raise RuntimeError(out_txt or f"{self._probe_tag} 退出码 {proc.returncode}")
                     try:
                         c = GdbRspClient("127.0.0.1", port, timeout=2.5)
                         c.connect()
@@ -1809,8 +1916,13 @@ class GdbServerBackend(_CoreDebugMixin):
                     except OSError:
                         time.sleep(0.06)
                 if cli is None:
-                    raise RuntimeError(f"等待 {self._probe_tag} GDB 端口超时")
+                    tail_txt = self._drainer.tail_text(limit=16, wait_s=0.05)
+                    raise RuntimeError(
+                        f"等待 {self._probe_tag} GDB 端口超时"
+                        + (f"\n输出:\n{tail_txt}" if tail_txt else "")
+                    )
                 self._gdb = cli
+                self._gdb_endpoint = ("127.0.0.1", port)
                 self._connected = True
                 if mode == "download":
                     self.reset_core(halt=False)
@@ -1823,6 +1935,7 @@ class GdbServerBackend(_CoreDebugMixin):
     def disconnect(self) -> None:
         with self._io_lock:
             self._connected = False
+            self._gdb_endpoint = None
             cli = self._gdb
             self._gdb = None
             if cli is not None:
@@ -1833,6 +1946,8 @@ class GdbServerBackend(_CoreDebugMixin):
                 cli.close()
             proc = self._proc
             self._proc = None
+            drainer = self._drainer
+            self._drainer = None
             if proc is not None:
                 try:
                     proc.terminate()
@@ -1843,7 +1958,7 @@ class GdbServerBackend(_CoreDebugMixin):
                         proc.wait(timeout=0.5)
                     except Exception:  # noqa: BLE001
                         pass
-                if proc.stdout is not None:
+                if drainer is None and proc.stdout is not None:
                     try:
                         proc.stdout.close()
                     except Exception:  # noqa: BLE001
@@ -1866,20 +1981,23 @@ class GdbServerBackend(_CoreDebugMixin):
 
     def read(self, addr: int, size: int) -> bytes:
         with self._io_lock:
-            if not self._connected or self._gdb is None:
+            if not self._connected:
                 raise RuntimeError(f"{self._probe_tag} 未连接")
+            self._gdb = self._ensure_gdb()
             return self._read_exact(addr, size)
 
     def read_regions(self, regions: Sequence[ReadRegion]) -> dict[int, bytes]:
         with self._io_lock:
-            if not self._connected or self._gdb is None:
+            if not self._connected:
                 raise RuntimeError(f"{self._probe_tag} 未连接")
+            self._gdb = self._ensure_gdb()
             return {id(r): self._read_exact(r.addr, r.size) for r in regions}
 
     def write(self, addr: int, data: bytes) -> None:
         with self._io_lock:
-            if not self._connected or self._gdb is None:
+            if not self._connected:
                 raise RuntimeError(f"{self._probe_tag} 未连接")
+            self._gdb = self._ensure_gdb()
             self._gdb.write_memory(addr, data)
 
     def is_halted(self) -> bool:

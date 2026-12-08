@@ -937,6 +937,127 @@ class TestMultiProbeMainWindowIntegration(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_subprocess_pipe_drain_and_socket_timeout_recovery(self) -> None:
+        # 1. Real child OpenOCD-like script writing >256KB (>4x kernel 64KB pipe) continuously
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_ocd = tmp / "fake_openocd_noisy.py"
+            fake_ocd.write_text(
+                f"#!{sys.executable}\n"
+                "import socket, sys, time\n"
+                "port = 0\n"
+                "for a in sys.argv[1:]:\n"
+                "    if 'tcl_port ' in a:\n"
+                "        for tok in a.split(';'):\n"
+                "            if 'tcl_port ' in tok:\n"
+                "                port = int(tok.strip().split()[-1])\n"
+                "srv = socket.socket()\n"
+                "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "srv.bind(('127.0.0.1', port))\n"
+                "srv.listen(4)\n"
+                "line = 'Warn : keep_alive polling SWD AP noisy log line ' + ('x' * 80) + '\\n'\n"
+                "for _ in range(3000):\n"
+                "    sys.stdout.write(line)\n"
+                "sys.stdout.flush()\n"
+                "while True:\n"
+                "    c, _ = srv.accept()\n"
+                "    buf = bytearray()\n"
+                "    closed = False\n"
+                "    while not closed:\n"
+                "        d = c.recv(4096)\n"
+                "        if not d:\n"
+                "            break\n"
+                "        buf.extend(d)\n"
+                "        while b'\\x1a' in buf:\n"
+                "            i = buf.find(b'\\x1a')\n"
+                "            cmd = bytes(buf[:i]).decode()\n"
+                "            del buf[:i+1]\n"
+                "            if cmd == 'shutdown':\n"
+                "                c.close()\n"
+                "                sys.exit(0)\n"
+                "            elif 'target current' in cmd:\n"
+                "                c.sendall(b'OK:stm32h7x.cpu\\x1a')\n"
+                "            elif 'llength' in cmd:\n"
+                "                c.sendall(b'OK:1\\x1a')\n"
+                "            elif 'get_reg' in cmd:\n"
+                "                c.sendall(b'OK:pc 0x08001234\\x1a')\n"
+                "            elif 'read_memory' in cmd:\n"
+                "                c.sendall(b'OK:0x11223344\\x1a')\n"
+                "            else:\n"
+                "                c.sendall(b'OK:\\x1a')\n"
+                "    c.close()\n",
+                encoding="utf-8",
+            )
+            fake_ocd.chmod(0o755)
+            scr = tmp / "scripts"
+            (scr / "interface").mkdir(parents=True)
+            (scr / "target").mkdir(parents=True)
+            (scr / "interface" / "cmsis-dap.cfg").write_text("#\n", encoding="utf-8")
+            (scr / "target" / "stm32f4x.cfg").write_text("#\n", encoding="utf-8")
+
+            with patch("live_debug.probes.find_openocd_installations", return_value=[(str(fake_ocd), str(scr))]):
+                be = OpenOCDBackend(device="STM32F407IG", interface_kind="cmsis_dap")
+                self.assertTrue(be.connect(mode="attach"))
+                try:
+                    # Exceeded >380 KB of stdout without blocking in pipe_write; live reads work
+                    self.assertEqual(be.read(0x2000_0000, 4), struct.pack("<I", 0x11223344))
+                    # Simulate a transient socket timeout -> closes dirty socket & reconnects cleanly
+                    be._tcl._sock.close()
+                    be._tcl.close()
+                    self.assertFalse(be._tcl.connected)
+                    self.assertEqual(be.read(0x2000_0000, 4), struct.pack("<I", 0x11223344))
+                finally:
+                    be.disconnect()
+
+    def test_main_window_bounded_drain_log_and_no_cascade_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = str(Path(tmpdir) / "cfg")
+            win = None
+            try:
+                win = LiveDebugMainWindow(theme_override="dark")
+                self.assertEqual(win.log_edit.maximumBlockCount(), 1500)
+                for i in range(1600):
+                    win._log(f"line-{i}", "info")
+                self.assertLessEqual(win.log_edit.blockCount(), 1500)
+
+                # Transport TimeoutError in read_regions does NOT trigger N per-region fallback read()s
+                single_reads: list[int] = []
+
+                class _TimeoutBe:
+                    connected = True
+                    def read_regions(self, regions):
+                        raise TimeoutError("slow usb")
+                    def read(self, addr, sz):
+                        single_reads.append(addr)
+                        return b""
+                    def disconnect(self):
+                        pass
+
+                win.backend = _TimeoutBe()
+                blobs = win._read_regions_raw([ReadRegion(0x2000_0000, 4), ReadRegion(0x2000_0100, 4)])
+                self.assertEqual(blobs, [b"", b""])
+                self.assertEqual(single_reads, [])
+                win.backend = None
+
+                # _drain_queue slices bursts <= 300 messages per tick instead of freezing GUI
+                win._running = True
+                win._smp_n = 0
+                win._smp_t0 = __import__("time").monotonic()
+                for i in range(450):
+                    win._queue.put(("batch", win._run_id, [(i * 0.001, [], [])], "Mock", 0))
+                win._drain_queue()
+                self.assertEqual(win._queue.qsize(), 150)
+                self.assertAlmostEqual(win._last_sample_t, 0.299, places=6)
+                win._running = False
+            finally:
+                if win is not None:
+                    win.close()
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
+
 
 if __name__ == "__main__":
     unittest.main()

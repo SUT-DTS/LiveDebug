@@ -440,6 +440,7 @@ class LiveDebugMainWindow(QWidget):
         self.log_edit = QPlainTextEdit()
         self.log_edit.setObjectName("logBox")
         self.log_edit.setReadOnly(True)
+        self.log_edit.setMaximumBlockCount(1500)
         dl.addWidget(self.log_edit, 1)
         outer.addWidget(self.log_drawer)
 
@@ -2889,7 +2890,7 @@ class LiveDebugMainWindow(QWidget):
             target=self._poll_loop, args=(self._run_id, stop_event), daemon=True
         )
         self._thread.start()
-        self._drain_timer.start(2)
+        self._drain_timer.start(4)
         self.start_btn.setEnabled(False)
         self.pause_btn.setEnabled(True)
         self._sync_pause_btn()
@@ -3248,11 +3249,15 @@ class LiveDebugMainWindow(QWidget):
         try:
             raw_map = self.backend.read_regions(regions)
             return [raw_map[id(r)] for r in regions]
+        except (TimeoutError, ConnectionError, OSError):
+            return [b""] * len(regions)
         except Exception:  # noqa: BLE001
             blobs: list[bytes] = []
             for r in regions:
                 try:
                     blobs.append(self.backend.read(r.addr, r.size))
+                except (TimeoutError, ConnectionError, OSError):
+                    return [b""] * len(regions)
                 except Exception:  # noqa: BLE001
                     blobs.append(b"")
             return blobs
@@ -3615,7 +3620,11 @@ class LiveDebugMainWindow(QWidget):
                 else:
                     ptag = getattr(self.backend, "probe_tag", "SWD")
                     mode_tag = f"{ptag} · SWD×{n_blocks}" + ("*" if dynamic_vars else "")
-                self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
+                # Backpressure guard: prevent unbounded queue growth if GUI stalls briefly
+                while self._queue.qsize() > 4000 and not _should_stop() and not _paused_or_epoch_changed():
+                    time.sleep(0.005)
+                if not _should_stop():
+                    self._queue.put(("batch", run_id, [(t_s, snaps, c_snaps)], mode_tag, skip_inc))
 
                 if not pacing_ready:
                     next_t = t_after + period
@@ -3640,9 +3649,14 @@ class LiveDebugMainWindow(QWidget):
         last_by_name = None
         last_children = []
         mode_changed = False
+        drain_t0 = time.monotonic()
+        drained_msgs = 0
         try:
-            while True:
+            while drained_msgs < 300:
+                if drained_msgs > 0 and (time.monotonic() - drain_t0) >= 0.012:
+                    break
                 item_msg = self._queue.get_nowait()
+                drained_msgs += 1
                 kind = item_msg[0]
                 if kind == "log":
                     if len(item_msg) >= 4:
