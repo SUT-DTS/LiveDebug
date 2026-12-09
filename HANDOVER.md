@@ -199,7 +199,8 @@
 24. `1ca5c5f`：基于实物 `SEGGER J-Link V9.70`（`SN 29734569`、`USB 12 Mbps` + `STM32F407IG`）定位并根治 J-Link 最高被锁死在 `1000 Hz` 的两大原因与界面 GIL 抢占——(1) 修复 `JLinkBackend.connect()` 调用 `pylink.JLink.connect()` 默认 `speed='auto'` 把用户 `4000/8000/12000 kHz` 覆盖重置为 `2000 kHz`（实测 `863–1007 Hz`）的隐藏 Bug，`connect()` / `reset()` 后立即重设并支持连接态 `set_speed()` 热更新，同时缓存 `JLINKARM_ReadMemEx` 原型与复用 ctypes 读缓冲 (`ctypes.string_at`)；(2) `_poll_loop` 在目标频率高于探针 `hss_caps["max_freq"] * 1.05`（V9.70 为 `1000 Hz`）时自动动态旁路 HSS 切换 SWD 块合并轮询（降频回 `<= max_freq` 自动恢复 HSS）；(3) 非 Mock 轮询期将 Python GIL 切换间隔降至 `0.1 ms`，并在 `>= 1000 Hz` 实机采集中将界面限帧收紧至 `31 FPS` 波 / `22 FPS` 3D 释放 GIL；`12000 kHz` 下真机 `DISPLAY=:1` 实测单变量最高达 `4109–4361 Hz`（`2000 Hz` 稳定）、`UserCtl` 双变量全屏/分屏稳达 `1996–2052 Hz`（`skip=1`）
 25. `704fe8f`：修复 Windows 安装卡死与 `BuildBackendWarning`——(1) [pyproject.toml](pyproject.toml) 迁移至 PEP 639 `license = "MIT"` / `license-files = ["LICENSE"]` 并声明 `requires = ["setuptools>=77.0.0", "packaging>=24.2"]`，消除 `setuptools>=77` 隔离构建弃用警告及 `packaging<24.2` 缺依赖报错；(2) [Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)（保持 UTF-8 BOM）与 [install_wizard.py](install_wizard.py) 改为子进程异步流式日志（避免 WinForms 主线程冻结、控制台 QuickEdit 误触挂起及全量缓冲无输出），新增默认勾选的清华 PyPI 镜像加速与失败自动回退官方源机制、`pip < 22.0` 按需升级与 64 位 Python 校验
 26. `294f500`：门面与图标全面升级——(1) 新增 `7C` 极简几何矢量图标（`L` 字样过渡示波脉冲曲线，更新 [assets/icon.svg](assets/icon.svg)、[assets/icon.png](assets/icon.png)、[assets/icon.ico](assets/icon.ico)）；(2) 参考 Cherry Studio 排版重写中英双语 [README.md](README.md) 与 [README_zh.md](README_zh.md)，同步更新 [pyproject.toml](pyproject.toml) 包描述，并将「优先跨领域参考成熟开源项目并先征询意见」沉淀入第 2.1 节协作规则
-27. 本次迭代：升级版本号至 `0.2.2` 并完善图标缓存刷新与进程图标绑定——(1) [qt_app.py](live_debug/qt_app.py) 启动设置 Windows `SetCurrentProcessExplicitAppUserModelID("SUT-DTS.LiveDebug")` 与 `QApplication.setWindowIcon`；(2) [updater.py](live_debug/updater.py) 新增 `sync_installed_icons()`，更新后自动覆盖 `~/.local/share/icons/hicolor/` 并刷新 `gtk-update-icon-cache`（Windows 下调用 `SHChangeNotify`/`ie4uinit.exe`）；(3) [install_wizard.py](install_wizard.py) 兼容 OneDrive 重定向桌面路径与自动刷新图标缓存；同步完成 GitHub About 简介与 14 个 Topics 设置
+27. `71f4476`：升级版本号至 `0.2.2` 并完善图标缓存刷新与进程图标绑定——(1) [qt_app.py](live_debug/qt_app.py) 启动设置 Windows `SetCurrentProcessExplicitAppUserModelID("SUT-DTS.LiveDebug")` 与 `QApplication.setWindowIcon`；(2) [updater.py](live_debug/updater.py) 新增 `sync_installed_icons()`，更新后自动覆盖 `~/.local/share/icons/hicolor/` 并刷新 `gtk-update-icon-cache`（Windows 下调用 `SHChangeNotify`/`ie4uinit.exe`）；(3) [install_wizard.py](install_wizard.py) 兼容 OneDrive 重定向桌面路径与自动刷新图标缓存；同步完成 GitHub About 简介与 14 个 Topics 设置
+28. 本次迭代：ST-Link 全链路优化与三探针标准化真机基准测试——(1) 修复 [probes.py](live_debug/probes.py) `_parse_host_port` 将 6 位以上纯数字 USB 序列号误判为 `127.0.0.1:65535` 端口的 Bug；(2) 修复 `ST-LINK_gdbserver -q` 漏传 `-cp` 与未匹配 `ST-LINK:<SN>` 导致 ST-Link 克隆版序列号在 sysfs 退化成 `'w'` 的问题；(3) 将 `STLinkGdbServerBackend` 调至 `stlink` 路由首位（1ch `2498 -> 3554 Hz` +42%、连接 `0.56s -> 0.11s`、4ch `2000 Hz` 零跳拍），并修复 `ST-LINK_gdbserver` `Attach`/`monitor reset` 默认停核问题（健康目标自动 `resume_core()`、Fault 现场保留停机）；(4) 完成 `Horco CMSIS-DAP`、`ST-Link V2`、`SEGGER J-Link V9.70` 三探针标准化实测并将基准表写入双语 README 与交接文档
 
 ---
 
@@ -296,12 +297,13 @@
 ```bash
 QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover -s tests -v
 ```
-- 最近一次实测已确认全部 **122 项** 自动化测试通过（`Ran 122 tests`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑过 26 项关键并发/生命周期集成测试）；另在 `DISPLAY=:1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗验证，以及两路真实硬件探针高刷采集闭环验证：
-  - `Horco CMSIS-DAP` + `STM32F407IG`（`UserCtl.livedebug`，`SWD×2 @ 4000 kHz`）：全屏波形与「波形+3D 姿态」双窗联调实测 `2000 Hz` 达 `1999–2000 Hz`（`skip=4..6`）、`1000 Hz` 达 `1000 Hz`（`skip=0..1`）、`10000 Hz` 下飙满探针物理上限 `~2601–2613 Hz`；
-  - `SEGGER J-Link V9.70`（`SN 29734569` + `STM32F407IG`，`12000 kHz`）：单变量 `SWD×1` 在 `10000 Hz` 下实测 `4109–4361 Hz`、`2000 Hz` 实测 `1999 Hz`（`skip=3`）、`1000 Hz` 稳跑 `HSS`（`997–1001 Hz`）；`UserCtl` 双变量 `SWD×2` 实测 `2000 Hz` 达 `1996 Hz`（`skip=1`）、`1000 Hz` 达 `999 Hz`（`skip=0`）。
+- 最近一次实测已确认全部 **122 项** 自动化测试通过（`Ran 122 tests in 94.162s`，0 失败，0 跳过；另在高强度 GC 阈值 `gc.set_threshold(150, 3, 3)` 下加跑过 26 项关键并发/生命周期集成测试）；另在 `DISPLAY=:1` 实窗桌面完成 Reset Run/Halt 与 HardFault 一键诊断弹窗验证，以及**三款真实硬件探针在 `STM32F407IG` 上的标准化基准测试**（`1 / 4 / 16 / 64` 通道连续/分散、`1000 / 2000 Hz` 闭环及 `HSS`，全程 `err=0`）：
+  - **`Horco CMSIS-DAP`**（`OpenOCDBackend`，`4 MHz / 8 MHz`）：`1ch` 最高 **`3,358.7 / 4,717.8 Hz`**（RTT p50 `0.28 / 0.20 ms`）；`4ch 合并` **`2,137.7 / 3,555.9 Hz`**；`16ch 合并` **`982.5 / 1,466.8 Hz`**；`64ch 合并` **`309.2 / 511.3 Hz`**（`127.8 KiB/s`）；`4ch/16ch 分散`（8 MHz）`1,259.5 / 332.8 Hz`；8 MHz 下 `1000/2000 Hz`（1ch & 4ch）均 `skips=0`；
+  - **`ST-Link V2`**（`4 MHz`）：优化后路由首选 `STLinkGdbServerBackend`（连接 `0.11 s`），`1ch` **`3,554.3 Hz`**（RTT p50 `0.26 ms`，对比 OpenOCD `2,498.4 Hz` 提升 +42%）、`4ch 合并` **`2,818.6 Hz`**、`16ch 合并` **`1,506.4 Hz`**、`64ch 合并` **`553.7 Hz`**（`138.4 KiB/s`）、`4ch/16ch 分散` `897.8 / 223.1 Hz`、`1000/2000 Hz`（1ch & 4ch）均 `skips=0`；实测验证 GDB 流水线发送 `m` 包会导致 `ST-LINK_gdbserver` 跌至 `24.2 Hz`，已确认必须保持顺序 `NoAck` 收发；
+  - **`SEGGER J-Link V9.70`**（`SN 29734569`，`4 MHz / 12 MHz`）：`1ch` **`4,281.3 / 5,369.4 Hz`**（RTT p50 `0.22 / 0.17 ms`）、`4ch 合并` **`3,568.3 / 4,485.6 Hz`**、`16ch 合并` **`1,822.8 / 2,549.4 Hz`**、`64ch 合并` **`677.2 / 1,016.9 Hz`**（`254.2 KiB/s`）、`4ch/16ch 分散`（12 MHz）`1,369.4 / 342.7 Hz`、`1000/2000 Hz`（1ch & 4ch）均 `skips=0`、`HSS @ 1000 Hz` 实测 `995.1–996.4 Hz`（`glitch=0`）；此前在 `DISPLAY=:1` 实窗 `UserCtl`（波形+3D双窗）亦稳跑 `2000 Hz`（`1996 Hz`, `skip=1`）。
 
 **尚未在真实硬件 / 打包环境执行的验证项**：
-1. **其余真机链路与在线写入联调**：ST-Link / probe-rs 高刷采样、`halt_core()` / `resume_core()` / `reset_core()` / `read_fault_context()`、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。
+1. **其余真机链路与在线写入联调**：`probe-rs` / `pyOCD` 高刷采样、J-Link/OpenOCD 的 `#15` 真机 HardFault 现场读取、真机 `.svd` 外设寄存器读写以及多级指针/位域在线写回表现。
 2. **跨平台打包验证**：`make app`（PyInstaller）与 `packaging/windows_installer.iss`（Inno Setup）成品在实体 Windows / Linux 桌面环境的安装、自更新与运行时验证。
 
 ---
@@ -309,7 +311,7 @@ QT_QPA_PLATFORM=offscreen /home/oxide/anaconda3/bin/python3 -m unittest discover
 ## 7. 剩余待办事项（按推荐优先级排序）
 
 ### 近期最高优先级（紧接当前进度）
-1. **其余真实探针与内核/外设真机写入回归验证**：验证 ST-Link / probe-rs 高刷采集，以及 J-Link/OpenOCD 的 `#11`–`#13`、`#15`（Halt / Resume / Reset / HardFault 现场读取）和 `#16` SVD 外设寄存器安全读写稳定性。
+1. **其余真实探针与内核/外设真机写入回归验证**：验证 `probe-rs` / `pyOCD` 高刷采集，以及 J-Link/OpenOCD/ST-Link 的 `#11`–`#13`、`#15`（真机 HardFault 现场读取）和 `#16` SVD 外设寄存器安全读写稳定性。
 
 ### 中期高价值 P1 功能补齐（建议顺序）
 2. **`#8` 示波器 Trigger 触发与 Pre-Trigger 预触发冻结**：利用现有 `WatchItem` 环形缓冲能力，在采集引擎后置触发判断状态机（上升沿/下降沿/阈值/简单表达式），触发后采集完后窗长度即自动冻结并定位到触发零点。

@@ -571,6 +571,32 @@ class TestMultiProbeDiscoveryAndRegistry(unittest.TestCase):
             self.assertIn(("cmsis_dap", "PICO99"), pts)
             self.assertIn(("jlink", "000601012345"), pts)
 
+            # Long all-digit USB serials must not be mistaken for TCP ports
+            self.assertIsNone(probes_mod._parse_host_port("770096002231363534313541"))
+            self.assertIsNone(probes_mod._parse_host_port("332107148630"))
+            self.assertEqual(probes_mod._parse_host_port("61234"), ("127.0.0.1", 61234))
+
+            # ST-LINK_gdbserver -q -cp output (`ST-LINK:<serial>`) is parsed and takes priority over 1-char sysfs
+            fake_st_out = SimpleNamespace(stdout="ST-LINK:770096002231363534313541\n")
+            st_calls = []
+
+            def _fake_st_run(cmd, **_kw):
+                st_calls.append(list(cmd))
+                return fake_st_out
+
+            with patch.object(probes_mod, "find_probe_rs_path", return_value=None), \
+                 patch.object(probes_mod, "find_stlink_gdbserver_paths", return_value=[("/fake/ST-LINK_gdbserver", "/fake/cp")]), \
+                 patch("live_debug.probes.subprocess.run", side_effect=_fake_st_run), \
+                 patch.object(probes_mod, "_scan_linux_sysfs_usb_probes", return_value=[]):
+                st_found = discover_connected_probes()
+            self.assertEqual(st_calls[0], ["/fake/ST-LINK_gdbserver", "-q", "-cp", "/fake/cp"])
+            self.assertEqual([(p.probe_type, p.serial) for p in st_found], [("stlink", "770096002231363534313541")])
+
+            # STLinkGdbServerBackend is prioritized first in MultiProbeRouterBackend when serial is given
+            router = create_probe_backend("stlink", device="STM32F407IG", probe_target="770096002231363534313541")
+            self.assertIsInstance(router, MultiProbeRouterBackend)
+            self.assertIsInstance(router._candidates[0], STLinkGdbServerBackend)
+
 
 class TestOpenOCDAndGdbBackends(unittest.TestCase):
     def test_openocd_012_batch_reads_writes_reset_and_fault(self) -> None:

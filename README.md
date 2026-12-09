@@ -90,6 +90,26 @@ Like LiveDebug? Give it a star to follow upcoming updates!
 
 ---
 
+# 📊 Hardware Benchmarks
+
+Measured on real **`STM32F407IG`** (`Linux x86_64`, USB 12 Mbps FS, `PollPacer` + contiguous 32-bit block coalescing, zero read errors across all runs):
+
+| Metric | `Horco CMSIS-DAP` (`OpenOCD`)<br>4 MHz / **8 MHz** | `ST-Link V2` (`ST-LINK_gdbserver`)<br>**4 MHz** *(OpenOCD 4 MHz)* | `SEGGER J-Link V9.70` (`JLinkBackend`)<br>4 MHz / **12 MHz** |
+| :--- | :--- | :--- | :--- |
+| **Connect Time** | `0.05 s` | **`0.11 s`** *(0.56 s)* | `0.10 s` / **`0.09 s`** |
+| **1ch 4B Max Rate** | `3,359 Hz` / **`4,718 Hz`** | **`3,554 Hz`** *(2,498 Hz)* | `4,281 Hz` / **`5,369 Hz`** |
+| **1ch RTT (`p50` / `p99`)** | `0.28 / 0.45` / **`0.20 / 0.35 ms`** | **`0.26 / 0.47 ms`** | `0.22 / 0.34` / **`0.17 / 0.29 ms`** |
+| **4ch 16B Coalesced** | `2,138 Hz` / **`3,556 Hz`** (`55.6 KiB/s`) | **`2,819 Hz`** (`44.0 KiB/s`) | `3,568 Hz` / **`4,486 Hz`** (`70.1 KiB/s`) |
+| **16ch 64B Coalesced** | `983 Hz` / **`1,467 Hz`** (`91.7 KiB/s`) | **`1,506 Hz`** (`94.2 KiB/s`) | `1,823 Hz` / **`2,549 Hz`** (`159.3 KiB/s`) |
+| **64ch 256B Coalesced** | `309 Hz` / **`511 Hz`** (`127.8 KiB/s`) | **`554 Hz`** (`138.4 KiB/s`) | `677 Hz` / **`1,017 Hz`** (`254.2 KiB/s`) |
+| **4ch / 16ch Scattered** *(4 / 16 blocks)* | **`1,260`** / **`333 Hz`** *(8 MHz)* | **`898`** / **`223 Hz`** | **`1,369`** / **`343 Hz`** *(12 MHz)* |
+| **Paced 1000 / 2000 Hz** *(4ch Coalesced)* | **`1000 / 2000 Hz`** (`skips=0`, 8 MHz) | **`1000 / 2000 Hz`** (`skips=0`) | **`1000 / 2000 Hz`** (`skips=0`) |
+| **Hardware HSS** | — | — | `996 Hz` (`glitch=0`, V9.70 HW cap `1 kHz`) |
+
+> **Coalesced vs. Scattered**: Merging nearby struct/array variables into a single SWD block boosts 4-channel and 16-channel throughput by **2.8×–4.4×** across all probes. On J-Link V9.70 (`HSS max 1 kHz`), LiveDebug automatically switches to coalesced SWD polling when target Hz exceeds `1050 Hz`.
+
+---
+
 # 📦 Installation
 
 ## Platform Support

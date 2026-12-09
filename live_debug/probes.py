@@ -58,7 +58,7 @@ PROBE_DEFS: dict[str, dict[str, str]] = {
     "stlink": {
         "label": "ST-Link (V2 / V2-1 / V3)",
         "short": "ST-Link",
-        "hint": "STMicroelectronics ST-Link（自动调度 pyOCD -> OpenOCD -> ST-LINK_gdbserver -> probe-rs）",
+        "hint": "STMicroelectronics ST-Link（优先 ST-LINK_gdbserver 高速驱动，回退 OpenOCD -> pyOCD -> probe-rs）",
         "target_ph": "可选：ST-Link 序列号（留空自动）",
     },
     "probe_rs": {
@@ -152,8 +152,10 @@ def _parse_host_port(spec: str, default_host: str = "127.0.0.1", default_port: i
         host, _, port_s = txt.rpartition(":")
         if port_s.isdigit():
             return (host.strip() or default_host), max(1, min(65535, int(port_s)))
-    if txt.isdigit():
-        return default_host, max(1, min(65535, int(txt)))
+    if txt.isdigit() and len(txt) <= 5:
+        port_n = int(txt)
+        if 1 <= port_n <= 65535:
+            return default_host, port_n
     return None
 
 
@@ -504,6 +506,9 @@ def _scan_linux_sysfs_usb_probes() -> list[ProbeDeviceInfo]:
                 ptype, lbl = ("cmsis_dap", prod or "CMSIS-DAP")
             else:
                 continue
+            if ptype == "stlink" and len(ser) < 4:
+                # Some ST-Link V2 clones expose a 1-byte/NUL-truncated raw iSerial (e.g. 'w') via sysfs
+                ser = ""
             out.append(ProbeDeviceInfo(
                 probe_type=ptype,
                 label=lbl,
@@ -595,10 +600,13 @@ def discover_connected_probes() -> list[ProbeDeviceInfo]:
     # 3. ST-LINK_gdbserver -q (if available)
     st_paths = find_stlink_gdbserver_paths()
     if st_paths:
-        st_bin, _cp = st_paths[0]
+        st_bin, st_cp = st_paths[0]
         try:
+            cmd_q = [st_bin, "-q"]
+            if st_cp:
+                cmd_q.extend(["-cp", st_cp])
             cp = subprocess.run(
-                [st_bin, "-q"],
+                cmd_q,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -607,7 +615,11 @@ def discover_connected_probes() -> list[ProbeDeviceInfo]:
                 creationflags=_subprocess_creationflags(),
             )
             for line in (cp.stdout or "").splitlines():
-                m = re.search(r"serial\s*number\s*:\s*([0-9A-Za-z_-]+)", line, flags=re.IGNORECASE)
+                m = re.search(
+                    r"(?:serial\s*number|st-link)\s*:\s*([0-9A-Za-z_-]{4,})",
+                    line,
+                    flags=re.IGNORECASE,
+                )
                 if m:
                     _append(ProbeDeviceInfo(
                         probe_type="stlink",
@@ -2105,6 +2117,9 @@ class GdbServerBackend(_CoreDebugMixin):
                 pass
             if not done or (halt and not self.is_halted()):
                 self._coredebug_reset(halt=halt)
+            elif not halt and self.is_halted():
+                # ST-LINK_gdbserver `monitor reset` leaves the target halted until resumed
+                self.resume_core()
             if halt:
                 regs = self._read_regs_with_fallback()
                 return True, (f"PC=0x{regs['PC']:08X}" if "PC" in regs else "")
@@ -2246,6 +2261,20 @@ class STLinkGdbServerBackend(GdbServerBackend):
             "未找到 ST-LINK_gdbserver 或 st-util。\n"
             "请安装 STM32CubeIDE（内置 ST-LINK_gdbserver）或 stlink-tools (`st-util`)。"
         )
+
+    def connect(self, mode: str = "attach") -> bool:
+        ok = super().connect(mode=mode)
+        # ST-LINK_gdbserver halts on initial GDB client attach even with `-g`;
+        # resume healthy running targets automatically while preserving active HardFault halts.
+        if ok and mode != "download" and self.is_halted():
+            try:
+                cfsr = self._read_u32(0xE000_ED28)
+                hfsr = self._read_u32(0xE000_ED2C)
+                if cfsr == 0 and (hfsr & 0xC000_0002) == 0:
+                    self.resume_core()
+            except Exception:  # noqa: BLE001
+                pass
+        return ok
 
 
 # ---------------------------------------------------------------------------
@@ -2637,12 +2666,12 @@ def create_probe_backend(
         )
 
     if pid == "stlink":
-        if _parse_host_port(tgt) is not None:
+        if _parse_host_port(tgt) is not None or "interface/" in tgt or tgt.endswith(".cfg"):
             return OpenOCDBackend(device=device, speed_khz=speed_khz, interface_kind="stlink", probe_target=tgt, probe_label="ST-Link")
         return MultiProbeRouterBackend(
             [
-                OpenOCDBackend(device=device, speed_khz=speed_khz, interface_kind="stlink", probe_target=tgt, probe_label="ST-Link"),
                 STLinkGdbServerBackend(device=device, speed_khz=speed_khz, probe_target=tgt, probe_label="ST-Link"),
+                OpenOCDBackend(device=device, speed_khz=speed_khz, interface_kind="stlink", probe_target=tgt, probe_label="ST-Link"),
                 PyOCDBackend(device=device, speed_khz=speed_khz, probe_family="stlink", probe_target=tgt, probe_label="ST-Link"),
                 ProbeRsBackend(device=device, speed_khz=speed_khz, probe_target=tgt, probe_label="ST-Link"),
             ],
