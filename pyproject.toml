@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "live-debug"
 version = "0.2.1"
-description = "J-Link live variable debugger with waveforms and 3D pose view (Ozone-like, no firmware changes)"
+description = "Non-intrusive embedded live variable debugger, real-time oscilloscope, and 3D attitude visualizer for J-Link / ST-Link / CMSIS-DAP / probe-rs / OpenOCD"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

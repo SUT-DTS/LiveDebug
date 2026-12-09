@@ -33,6 +33,7 @@ _COPY_ITEMS = (
     "main.py",
     "pyproject.toml",
     "README.md",
+    "README_zh.md",
     "LICENSE",
     "install_desktop.py",
     "install_wizard.py",

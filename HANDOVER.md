@@ -25,9 +25,10 @@
 ### 2.1 文档联动与版本管理规则
 1. **简体中文提交与及时推送**：所有 Git commit message 必须统一使用**简体中文**精准描述修改内容；每次功能开发或修复并在本地测试验证通过后，及时提交并推送至 `origin/main`。
 2. **推送前联动更新双文档**：
-   - 改动涉及安装方式、系统适配、启动命令或面向用户的说明时，推送前必须同步更新 [README.md](README.md)（保持双语结构完整，暂未适配的系统明确写「暂无」）；
+   - 改动涉及安装方式、系统适配、启动命令或面向用户的说明时，推送前必须同步更新 [README.md](README.md) 与 [README_zh.md](README_zh.md)（保持中英双语同步完整，暂未适配的系统明确写「暂无」）；
    - 改动涉及功能实现、模块架构、技术坑位、性能优化或测试基准时，推送前必须同步更新本文档（[HANDOVER.md](HANDOVER.md)）。
 3. **保护本地调试工程目录**：[project/](project) 等本地个人调试工程（如 `UserCtl.livedebug`）切勿误暂存或提交到公共仓库。
+4. **优先跨领域参考成熟开源项目并先征询意见**：面对新功能、交互/架构重设计、图标视觉或对外展示（README/GitHub 简介与标签等）改版时，优先调研不同领域高星开源项目的成熟范式并附可查证仓库网址，整理多套方案供用户挑选确认后再实施。
 
 ### 2.2 UI 视觉、文案与交互铁律
 1. **Material Design 成套主题与低刺激观感**：
@@ -196,7 +197,8 @@
 22. `c813bf6`：进一步优化 2000 Hz 链路瓶颈——将 `PollPacer.compute_sleep_s` 最小休眠门限提高至 `0.85 ms` 以避免在 2000 Hz (`0.5 ms`) USB 突发中误入微休眠打断 `1 ms` USB 流水线；新增 `OpenOCDTclClient.eval_raw` 零拷贝接收快路径与 `_PACK_U32`/`struct.pack` 单次编解码；在 `>= 1000 Hz` 非 Mock 采集中启用 4 帧/`2 ms` 批入队，降 4 倍线程锁唤醒开销
 23. `acbd643`：基于实物 `Horco CMSIS-DAP` + `STM32F407IG`（`UserCtl.livedebug`，`SWD×2 @ 4000 kHz`）在真实 `DISPLAY=:1` X11 环境下的 Profiling 验证与根治——(1) 将 `PollPacer` 追赶欠债窗口由 `10 * p`（5 ms）放宽至 `max(15 ms, min(50 ms, 40 * p))` 并限定 `sleep_bias` 上限 `min(2.0 ms, 0.8 * p)`；(2) `WaveCanvasWidget` 新增 `_explicit_dirty` 并在非显式脏置且局部叠层曝光时直接复用缓存 `_frame_pix`，消除 30 Hz `HUD` 触发的 81–85 FPS 冗余 OpenGL 读回；真机 X11 实测稳跑 `2000/1000 Hz`
 24. `1ca5c5f`：基于实物 `SEGGER J-Link V9.70`（`SN 29734569`、`USB 12 Mbps` + `STM32F407IG`）定位并根治 J-Link 最高被锁死在 `1000 Hz` 的两大原因与界面 GIL 抢占——(1) 修复 `JLinkBackend.connect()` 调用 `pylink.JLink.connect()` 默认 `speed='auto'` 把用户 `4000/8000/12000 kHz` 覆盖重置为 `2000 kHz`（实测 `863–1007 Hz`）的隐藏 Bug，`connect()` / `reset()` 后立即重设并支持连接态 `set_speed()` 热更新，同时缓存 `JLINKARM_ReadMemEx` 原型与复用 ctypes 读缓冲 (`ctypes.string_at`)；(2) `_poll_loop` 在目标频率高于探针 `hss_caps["max_freq"] * 1.05`（V9.70 为 `1000 Hz`）时自动动态旁路 HSS 切换 SWD 块合并轮询（降频回 `<= max_freq` 自动恢复 HSS）；(3) 非 Mock 轮询期将 Python GIL 切换间隔降至 `0.1 ms`，并在 `>= 1000 Hz` 实机采集中将界面限帧收紧至 `31 FPS` 波 / `22 FPS` 3D 释放 GIL；`12000 kHz` 下真机 `DISPLAY=:1` 实测单变量最高达 `4109–4361 Hz`（`2000 Hz` 稳定）、`UserCtl` 双变量全屏/分屏稳达 `1996–2052 Hz`（`skip=1`）
-25. 本次迭代：修复 Windows 安装卡死与 `BuildBackendWarning`——(1) [pyproject.toml](pyproject.toml) 迁移至 PEP 639 `license = "MIT"` / `license-files = ["LICENSE"]` 并声明 `requires = ["setuptools>=77.0.0", "packaging>=24.2"]`，消除 `setuptools>=77` 隔离构建弃用警告及 `packaging<24.2` 缺依赖报错；(2) [Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)（保持 UTF-8 BOM）与 [install_wizard.py](install_wizard.py) 改为子进程异步流式日志（避免 WinForms 主线程冻结、控制台 QuickEdit 误触挂起及全量缓冲无输出），新增默认勾选的清华 PyPI 镜像加速与失败自动回退官方源机制、`pip < 22.0` 按需升级与 64 位 Python 校验
+25. `704fe8f`：修复 Windows 安装卡死与 `BuildBackendWarning`——(1) [pyproject.toml](pyproject.toml) 迁移至 PEP 639 `license = "MIT"` / `license-files = ["LICENSE"]` 并声明 `requires = ["setuptools>=77.0.0", "packaging>=24.2"]`，消除 `setuptools>=77` 隔离构建弃用警告及 `packaging<24.2` 缺依赖报错；(2) [Install-LiveDebug.ps1](installer/Install-LiveDebug.ps1)（保持 UTF-8 BOM）与 [install_wizard.py](install_wizard.py) 改为子进程异步流式日志（避免 WinForms 主线程冻结、控制台 QuickEdit 误触挂起及全量缓冲无输出），新增默认勾选的清华 PyPI 镜像加速与失败自动回退官方源机制、`pip < 22.0` 按需升级与 64 位 Python 校验
+26. 本次迭代：门面与图标全面升级——(1) 新增 `7C` 极简几何矢量图标（`L` 字样过渡示波脉冲曲线，更新 [assets/icon.svg](assets/icon.svg)、[assets/icon.png](assets/icon.png)、[assets/icon.ico](assets/icon.ico)）；(2) 参考 Cherry Studio 排版重写中英双语 [README.md](README.md) 与 [README_zh.md](README_zh.md)，同步更新 [pyproject.toml](pyproject.toml) 包描述，并将「优先跨领域参考成熟开源项目并先征询意见」沉淀入第 2.1 节协作规则
 
 ---
 

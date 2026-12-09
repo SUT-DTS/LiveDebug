@@ -506,7 +506,7 @@ $btnInstall.Add_Click({
         if ($ResolvedSource) {
             if ($ResolvedSource -ne (Resolve-Path $targetDir).Path) {
                 Write-Log "正在复制程序文件到安装目录..." 32
-                foreach ($item in @("live_debug", "assets", "packaging", "installer", "main.py", "pyproject.toml", "README.md", "LICENSE", "install_desktop.py", "install_wizard.py", "Install-LiveDebug.bat")) {
+                foreach ($item in @("live_debug", "assets", "packaging", "installer", "main.py", "pyproject.toml", "README.md", "README_zh.md", "LICENSE", "install_desktop.py", "install_wizard.py", "Install-LiveDebug.bat")) {
                     if ($script:CancelRequested) { throw "安装已取消。" }
                     $sp = Join-Path $ResolvedSource $item
                     $dp = Join-Path $targetDir $item

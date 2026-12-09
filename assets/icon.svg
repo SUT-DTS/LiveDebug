@@ -1,26 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="m3bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1D2026"/>
-      <stop offset="100%" stop-color="#111318"/>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D152B"/>
+      <stop offset="100%" stop-color="#141F3D"/>
     </linearGradient>
-    <linearGradient id="m3wave" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#A8C7FA"/>
-      <stop offset="100%" stop-color="#7BDFF2"/>
+    <linearGradient id="lWaveGrad" x1="0.1" y1="0.1" x2="0.95" y2="0.85">
+      <stop offset="0%" stop-color="#2968FF"/>
+      <stop offset="50%" stop-color="#15BEE6"/>
+      <stop offset="100%" stop-color="#14DCA2"/>
     </linearGradient>
   </defs>
-  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#m3bg)" stroke="#44474F" stroke-width="3"/>
-  <g stroke="#282A31" stroke-width="2">
-    <path d="M56 40v176"/><path d="M104 40v176"/><path d="M152 40v176"/><path d="M200 40v176"/>
-    <path d="M40 64h176"/><path d="M40 112h176"/><path d="M40 160h176"/><path d="M40 208h176"/>
-  </g>
-  <!-- M3 Tonal HUD Chip -->
-  <rect x="34" y="34" width="90" height="32" rx="16" fill="#2A4678" stroke="#A8C7FA" stroke-opacity="0.35" stroke-width="2"/>
-  <circle cx="52" cy="50" r="5" fill="#81C995"/>
-  <rect x="65" y="46" width="44" height="8" rx="4" fill="#D8E2FF"/>
-  <!-- M3 Harmonic Waveforms -->
-  <path d="M34 152 C 58 152, 66 88, 90 88 C 114 88, 122 184, 146 184 C 170 184, 178 108, 202 108 C 212 108, 218 122, 222 132"
-        fill="none" stroke="url(#m3wave)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M34 174 L 74 174 L 74 128 L 118 128 L 118 192 L 166 192 L 166 116 L 222 116"
-        fill="none" stroke="#81C995" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)" stroke="#23335C" stroke-width="2"/>
+  <path d="M 70 68
+           L 70 155
+           Q 70 166 81 166
+           L 112 166
+           C 118 166 121 163 124 156
+           L 133 130
+           C 135 124 140 124 142 130
+           L 158 184
+           C 160 190 165 190 167 184
+           L 174 162
+           C 176 157 179 155 184 155
+           L 196 155"
+        fill="none"
+        stroke="url(#lWaveGrad)"
+        stroke-width="18.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
 </svg>
