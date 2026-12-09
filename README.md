@@ -83,9 +83,10 @@ Like LiveDebug? Give it a star to follow upcoming updates!
 - 🧱 **Memory Hex Dump**: Inspect `8 / 16 / 32-bit` LE memory with symbol/`*ptr` jump, ASCII view, live delta highlights, inline editing, and `.bin` / `.txt` export.
 - 🩺 **One-Click Cortex-M HardFault Diagnosis**: Reads `CFSR` / `HFSR` / `MMFAR` / `BFAR` and `MSP`/`PSP` stacked frames (FPU & `STKALIGN` aware) and resolves `Stacked PC`/`LR` directly to DWARF source lines.
 
-## Multi-Probe Support & Workspace
+## Multi-Probe Support, SEGGER RTT & Workspace
 
 - 🔌 **Multi-Probe Routing**: Switch seamlessly between `SEGGER J-Link`, `CMSIS-DAP / DAPLink`, `ST-Link`, `probe-rs`, `OpenOCD`, `pyOCD`, and remote `GDB Server`, with one-click probe discovery and `.livedebug` portable project files.
+- 📡 **Cross-Probe SEGGER RTT**: Full bidirectional ANSI terminal + command history across **J-Link Native RTT** and **universal SWD `_SEGGER_RTT` ring buffers** (`ST-Link` / `CMSIS-DAP` / `OpenOCD` / `pyOCD`), plus **JustFloat** / **Fixed** binary stream decoding into `rtt.ch*` virtual channels for live waveforms, FFT, and Time Machine.
 - 🪟 **Multi-Window M3 Stage**: Detachable snap-to-edge subwindows, 12 curated themes, custom blurred backgrounds, and silent startup update checks from `SUT-DTS/LiveDebug`.
 
 ---

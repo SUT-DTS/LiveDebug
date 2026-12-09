@@ -119,6 +119,7 @@ from .qt_hud import HudWatchOverlay
 from .qt_mem_svd import MemoryHexView, SvdPeripheralView
 from .qt_plots import FFTView, XYPlotView
 from .qt_pose import PoseView
+from .qt_rtt import RttTerminalView
 from .qt_wave import WaveView
 from .qt_workspace import SNAP_ZONES, WorkspaceStage, WorkspaceSubWindow
 from .updater import UpdateInfo, apply_update, check_for_updates, restart_application
@@ -175,6 +176,7 @@ class LiveDebugMainWindow(QWidget):
         self._skip_count = 0
         self._skip_warned = False
         self._last_sample_t = 0.0
+        self._rtt_stream_t_offset: float | None = None
         self._color_idx = 0
         self._status_text = "就绪"
         self._fps_last = 0
@@ -190,7 +192,7 @@ class LiveDebugMainWindow(QWidget):
         self._aux_dirty = False
         self._log_visible = False
         self._log_unread_warn = False
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0, "rtt": 0}
         self._taskbar_btns: dict[str, QPushButton] = {}
 
         self._log_anim: QVariantAnimation | None = None
@@ -527,7 +529,7 @@ class LiveDebugMainWindow(QWidget):
             if not isinstance(rec, dict):
                 continue
             kind = str(rec.get("kind", ""))
-            if kind not in ("wave", "pose", "xy", "fft", "svd", "mem"):
+            if kind not in ("wave", "pose", "xy", "fft", "svd", "mem", "rtt"):
                 continue
             fr = rec.get("float_rect")
             rect = QRectF(*fr).toRect() if isinstance(fr, list) and len(fr) == 4 else None
@@ -556,13 +558,13 @@ class LiveDebugMainWindow(QWidget):
         # Always launch with a clean default workspace & empty watch state (no cross-run leftovers).
         self.cfg["workspace_windows"] = []
         self.cfg["active_preset"] = ""
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0, "rtt": 0}
         self._spawn_component("wave", snap_zone="full", focus=True, animate=False)
         self._rebuild_taskbar()
         self._sync_hud_and_views()
 
     def _next_win_tag_title(self, kind: str) -> tuple[str, str, str]:
-        prefix_map = {"wave": "波", "pose": "3D", "xy": "XY", "fft": "FFT", "svd": "SVD", "mem": "内存"}
+        prefix_map = {"wave": "波", "pose": "3D", "xy": "XY", "fft": "FFT", "svd": "SVD", "mem": "内存", "rtt": "RTT"}
         name_map = {
             "wave": "波形",
             "pose": "3D 姿态",
@@ -570,6 +572,7 @@ class LiveDebugMainWindow(QWidget):
             "fft": "FFT 频谱",
             "svd": "外设寄存器",
             "mem": "内存监视",
+            "rtt": "RTT 终端",
         }
         used_tags = {sw.short_tag for sw in self.stage.windows}
         used_ids = {sw.win_id for sw in self.stage.windows}
@@ -710,6 +713,20 @@ class LiveDebugMainWindow(QWidget):
             )
             if not mem_state and self._backend_connected():
                 widget.refresh_memory()
+        elif kind == "rtt":
+            rtt_state = state if isinstance(state, dict) else {}
+            widget = RttTerminalView(
+                get_cfg=lambda: self.cfg,
+                is_connected=self._backend_connected,
+                get_backend=lambda: self.backend,
+                get_symbols=self._symbol_map,
+                get_elf_path=lambda: self.elf_path,
+                on_stream_frames=self._ingest_rtt_stream_frames,
+                last_dir=self._last_dir,
+                remember_dir=self._remember_dir,
+                log_fn=self._log,
+                state=rtt_state,
+            )
         else:
             raise ValueError(f"Unknown component kind: {kind}")
 
@@ -790,6 +807,7 @@ class LiveDebugMainWindow(QWidget):
         menu.addSeparator()
         menu.addAction("🔧 外设寄存器 (SVD)", lambda: self._spawn_component("svd"))
         menu.addAction("🧱 内存监视 (Hex)", lambda: self._spawn_component("mem"))
+        menu.addAction("📡 RTT 终端", lambda: self._spawn_component("rtt"))
         diag_act = menu.addAction("🩺 HardFault 一键诊断…", self._open_fault_diagnosis)
         diag_act.setEnabled(self._backend_connected())
         menu.addSeparator()
@@ -915,6 +933,8 @@ class LiveDebugMainWindow(QWidget):
             sv.apply_theme()
         for mv in self._all_views(MemoryHexView):
             mv.apply_theme()
+        for rv in self._all_views(RttTerminalView):
+            rv.apply_theme()
         self._rebuild_taskbar()
         self.update()
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
@@ -1430,7 +1450,7 @@ class LiveDebugMainWindow(QWidget):
                 except Exception:  # noqa: BLE001
                     pass
         self.stage.clear_all_windows()
-        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0}
+        self._win_seq = {"wave": 0, "pose": 0, "xy": 0, "fft": 0, "svd": 0, "mem": 0, "rtt": 0}
         win_recs = snapshot.get("windows") or []
         if isinstance(win_recs, list) and win_recs:
             self._restore_window_list(win_recs, animate=False)
@@ -1876,6 +1896,8 @@ class LiveDebugMainWindow(QWidget):
             mv.refresh_symbol_choices()
             if self._backend_connected():
                 mv.refresh_memory()
+        for rv in self._all_views(RttTerminalView):
+            rv.on_symbols_updated()
         if self._backend_connected():
             for sv in self._all_views(SvdPeripheralView):
                 sv.refresh_registers()
@@ -1918,7 +1940,7 @@ class LiveDebugMainWindow(QWidget):
         missing: list[str] = []
         with self._state_lock:
             for it in self.watch:
-                if getattr(it, "_offline", False) or it.var.name.startswith("@"):
+                if getattr(it, "_offline", False) or getattr(it, "_rtt_stream", False) or it.var.name.startswith("@"):
                     continue
                 nv = resolve_var(it.var.name, self.symbols)
                 if nv is not None:
@@ -1966,6 +1988,8 @@ class LiveDebugMainWindow(QWidget):
             mv.refresh_symbol_choices()
             if self._backend_connected():
                 mv.refresh_memory()
+        for rv in self._all_views(RttTerminalView):
+            rv.on_symbols_updated()
 
     def _apply_dwarf_types(self, d: dict) -> None:
         if not d:
@@ -2480,6 +2504,9 @@ class LiveDebugMainWindow(QWidget):
         if item_hit is not None and getattr(item_hit, "_offline", False):
             show_message_box(self, "information", "提示", "离线导入的 CSV 变量仅供回放分析，不支持写入目标内存")
             return
+        if item_hit is not None and getattr(item_hit, "_rtt_stream", False):
+            show_message_box(self, "information", "提示", "RTT 虚拟流通道仅用于波形与频谱观测，不支持写入目标内存")
+            return
         if self.backend is None or not self.backend.connected:
             show_message_box(self, "information", "提示", "请先连接设备")
             return
@@ -2549,7 +2576,11 @@ class LiveDebugMainWindow(QWidget):
             if cvals:
                 self._pose_var_cache[name] = cvals
                 return cvals
-        var = next((w.var for w in self.watch if w.var.name == name), None) or resolve_var(
+        watch_it = next((w for w in self.watch if w.var.name == name), None)
+        if watch_it is not None and getattr(watch_it, "_rtt_stream", False) and watch_it.last_vals:
+            self._pose_var_cache[name] = watch_it.last_vals
+            return watch_it.last_vals
+        var = (watch_it.var if watch_it is not None else None) or resolve_var(
             name, self.symbols, self._child_vars
         )
         if var is not None and self.backend is not None and self.backend.connected:
@@ -2921,6 +2952,7 @@ class LiveDebugMainWindow(QWidget):
         self._skip_count = 0
         self._skip_warned = False
         self._last_sample_t = 0.0
+        self._rtt_stream_t_offset = None
         self._last_hud_upd = 0.0
         self._last_wave_draw = 0.0
         self._last_pose_draw = 0.0
@@ -3208,6 +3240,8 @@ class LiveDebugMainWindow(QWidget):
         for mv in self._all_views(MemoryHexView):
             mv.cleanup()
             mv.auto_chk.setChecked(False)
+        for rv in self._all_views(RttTerminalView):
+            rv.cleanup()
         self._pose_var_cache.clear()
         self._child_last_vals.clear()
         if self.backend is not None:
@@ -3254,11 +3288,13 @@ class LiveDebugMainWindow(QWidget):
         )
 
     def _live_watch_vars_locked(self) -> tuple[list[Var], list[tuple[str, Var]]]:
-        """Return live (non-offline, non-missing) watch roots and expanded HUD children."""
+        """Return live (non-offline, non-missing, non-virtual-stream) watch roots and expanded HUD children."""
         skip_names = {
             w.var.name
             for w in self.watch
-            if getattr(w, "_offline", False) or getattr(w, "_missing_sym", False)
+            if getattr(w, "_offline", False)
+            or getattr(w, "_missing_sym", False)
+            or getattr(w, "_rtt_stream", False)
         }
         roots = [
             w.var for w in self.watch
@@ -3841,6 +3877,10 @@ class LiveDebugMainWindow(QWidget):
                 else:
                     self.hud.update_values(last_by_name, last_children)
 
+        self._render_dirty_views(now)
+
+    def _render_dirty_views(self, now: float) -> None:
+        """Render visible Wave/Pose/XY/FFT views respecting adaptive frame-rate gating."""
         vis_wins = (
             self.stage.visible_windows()
             if hasattr(self.stage, "visible_windows")
@@ -3887,11 +3927,79 @@ class LiveDebugMainWindow(QWidget):
             for av in vis_aux:
                 av.canvas.update()
 
+    def _ingest_rtt_stream_frames(
+        self,
+        timed_frames: list[tuple[float, list[float], bytes]],
+        _decoder=None,
+    ) -> None:
+        """Ingest decoded binary RTT telemetry frames into virtual ``rtt.ch*`` watch channels."""
+        if not timed_frames or self._paused or self._closing:
+            return
+        max_ch = max(len(vals) for _, vals, _ in timed_frames)
+        if max_ch <= 0:
+            return
+
+        now = time.monotonic()
+        existing_map = {w.var.name: w for w in self.watch}
+        added_any = False
+        ch_items: list[WatchItem] = []
+        for idx in range(max_ch):
+            ch_name = f"rtt.ch{idx}"
+            it = existing_map.get(ch_name)
+            if it is None:
+                it = self._ensure_watch_var(Var(ch_name, 0, 4, "f32", 1))
+                it._rtt_stream = True
+                existing_map[ch_name] = it
+                added_any = True
+            elif not getattr(it, "_rtt_stream", False):
+                it._rtt_stream = True
+            ch_items.append(it)
+
+        with self._state_lock:
+            if self._rtt_stream_t_offset is None:
+                if self._running and self._t0 > 0.0:
+                    self._rtt_stream_t_offset = max(0.0, now - self._t0) - float(timed_frames[-1][0])
+                elif self._last_sample_t > 0.0:
+                    self._rtt_stream_t_offset = float(self._last_sample_t) + 1e-4 - float(timed_frames[0][0])
+                else:
+                    self._rtt_stream_t_offset = -float(timed_frames[0][0])
+
+            offset = self._rtt_stream_t_offset
+            last_by_name: dict[str, tuple[list, bytes]] = {}
+            for t_raw, vals, _raw_pay in timed_frames:
+                cand_t = float(t_raw) + offset
+                t = max(self._last_sample_t + 1e-6 if self._last_sample_t > 0.0 else 0.0, cand_t)
+                self._last_sample_t = t
+                if not self._running:
+                    self._smp_n += 1
+                for idx, val in enumerate(vals):
+                    fv = float(val)
+                    raw_f = struct.pack("<f", fv)
+                    it = ch_items[idx]
+                    it.append_sample(t, [fv], raw_f)
+                    last_by_name[it.var.name] = ([fv], raw_f)
+
+        if added_any:
+            self._sync_hud_and_views()
+
+        self._wave_dirty = True
+        if not self._replay_active:
+            self._pose_dirty = True
+        self._aux_dirty = True
+        if now - self._last_hud_upd >= 1.0 / 30.0:
+            self._last_hud_upd = now
+            if self._replay_active:
+                self._refresh_tm_controls()
+            elif last_by_name:
+                self.hud.update_values(last_by_name, [])
+        self._render_dirty_views(now)
+
     # ------------------------------------------------------------------ Actions & Dialogs
     def _clear_plots(self) -> None:
         self._exit_replay(hide_bar=True)
         for item in self.watch:
             item.clear_samples()
+        self._rtt_stream_t_offset = None
         self._pose_var_cache.clear()
         self._child_last_vals.clear()
         for pv in self._all_views(PoseView):

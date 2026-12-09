@@ -83,9 +83,10 @@
 - 🧱 **原始 Memory Hex Dump**：支持 `8 / 16 / 32-bit` 小端查看、符号/`*ptr` 快速跳转、ASCII 对照、变动高亮、双击写回及 `.bin` / `.txt` 导出。
 - 🩺 **Cortex-M HardFault 一键诊断**：瞬停读取 `CFSR` / `HFSR` / `MMFAR` / `BFAR` 与 `MSP`/`PSP` 异常栈帧（自动识别 FPU 与 `STKALIGN`），结合 DWARF `.debug_line` 精准反解出错源码行。
 
-## 多探针与工程工作区
+## 多探针、SEGGER RTT 与工作区
 
 - 🔌 **多探针统一调度**：支持 `SEGGER J-Link`、`CMSIS-DAP / DAPLink`、`ST-Link`、`probe-rs`、`OpenOCD`、`pyOCD` 与远程 `GDB Server`，一键扫描接入探针与便携式 `.livedebug` 多工程档案。
+- 📡 **全探针兼容 SEGGER RTT**：双栈自动适配 **J-Link 原生硬件 RTT** 与 **SWD 通用 `_SEGGER_RTT` 环形缓冲区**（`ST-Link` / `CMSIS-DAP` / `OpenOCD` / `pyOCD` 无需 J-Link 亦可运行），提供 ANSI 彩色终端、历史命令下行交互，并支持 **JustFloat** / **定长二进制帧流**直接入图（`rtt.ch*`）。
 - 🪟 **多窗口 M3 桌面**：支持边缘贴靠分屏、12 套精选主题、自定义模糊桌面背景与启动静默检查更新。
 
 ---

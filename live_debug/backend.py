@@ -913,6 +913,16 @@ class MockBackend:
     fabricated small integers; symbols are registered via ``add_symbol``.
     """
 
+    _RTT_CB_ADDR = 0x2000_5000
+    _RTT_NAME_TERM_ADDR = 0x2000_5080
+    _RTT_NAME_WAVE_ADDR = 0x2000_5090
+    _RTT_UP0_BUF_ADDR = 0x2000_5200
+    _RTT_UP0_SIZE = 2048
+    _RTT_UP1_BUF_ADDR = 0x2000_5A00
+    _RTT_UP1_SIZE = 2048
+    _RTT_DOWN0_BUF_ADDR = 0x2000_6200
+    _RTT_DOWN0_SIZE = 512
+
     def __init__(self) -> None:
         self._mem: dict[int, bytearray] = {}
         self._vars: dict[str, Var] = {}
@@ -922,6 +932,12 @@ class MockBackend:
         self._halt_t: float | None = None
         self._fault_kind: str = "healthy"
         self._mock_core_regs: dict[str, int] = {}
+        self._rtt_t0 = self._t0
+        self._rtt_log_seq = 0
+        self._rtt_next_log_t = 0.0
+        self._rtt_next_wave_t = 0.0
+        self._rtt_rx_frag = ""
+        self._pumping_rtt = False
         self._seed_symbols()
 
     def _seed_symbols(self) -> None:
@@ -1034,6 +1050,183 @@ class MockBackend:
         }
         for addr, val in regs.items():
             self._mem[addr] = bytearray(struct.pack("<I", val))
+        self._seed_mock_rtt()
+
+    def _seed_mock_rtt(self) -> None:
+        """Seed a realistic 32-bit _SEGGER_RTT control block + Up0/Up1/Down0 ring buffers."""
+        cb_buf = bytearray(96)
+        struct.pack_into("<16sII", cb_buf, 0, b"SEGGER RTT", 2, 1)
+        # Up#0: Terminal (2048 B)
+        struct.pack_into(
+            "<6I",
+            cb_buf,
+            24,
+            self._RTT_NAME_TERM_ADDR,
+            self._RTT_UP0_BUF_ADDR,
+            self._RTT_UP0_SIZE,
+            0,
+            0,
+            0,
+        )
+        # Up#1: WaveStream (2048 B)
+        struct.pack_into(
+            "<6I",
+            cb_buf,
+            48,
+            self._RTT_NAME_WAVE_ADDR,
+            self._RTT_UP1_BUF_ADDR,
+            self._RTT_UP1_SIZE,
+            0,
+            0,
+            0,
+        )
+        # Down#0: Terminal (512 B)
+        struct.pack_into(
+            "<6I",
+            cb_buf,
+            72,
+            self._RTT_NAME_TERM_ADDR,
+            self._RTT_DOWN0_BUF_ADDR,
+            self._RTT_DOWN0_SIZE,
+            0,
+            0,
+            0,
+        )
+        self._mem[self._RTT_CB_ADDR] = cb_buf
+        self._mem[self._RTT_NAME_TERM_ADDR] = bytearray(b"Terminal\x00")
+        self._mem[self._RTT_NAME_WAVE_ADDR] = bytearray(b"WaveStream\x00")
+        self._mem[self._RTT_UP0_BUF_ADDR] = bytearray(self._RTT_UP0_SIZE)
+        self._mem[self._RTT_UP1_BUF_ADDR] = bytearray(self._RTT_UP1_SIZE)
+        self._mem[self._RTT_DOWN0_BUF_ADDR] = bytearray(self._RTT_DOWN0_SIZE)
+        self._vars["_SEGGER_RTT"] = Var("_SEGGER_RTT", self._RTT_CB_ADDR, 96, "u8", 96)
+        self._rtt_t0 = time.monotonic()
+        self._rtt_log_seq = 0
+        self._rtt_next_log_t = 0.0
+        self._rtt_next_wave_t = 0.0
+        self._rtt_rx_frag = ""
+
+    def _rtt_push_up(self, up_idx: int, data: bytes) -> int:
+        """Write target -> host bytes into simulated SEGGER RTT Up ring buffer ``up_idx``."""
+        if not data or up_idx not in (0, 1):
+            return 0
+        cb = self._mem.get(self._RTT_CB_ADDR)
+        if cb is None or len(cb) < 72:
+            return 0
+        desc_off = 24 + up_idx * 24
+        _, p_buf, sz, wr_off, rd_off, _ = struct.unpack_from("<6I", cb, desc_off)
+        ring = self._mem.get(p_buf)
+        if ring is None or sz < 2 or wr_off >= sz or rd_off >= sz:
+            return 0
+        free = (sz - wr_off + rd_off - 1) if wr_off >= rd_off else (rd_off - wr_off - 1)
+        if free < len(data):
+            return 0
+        n = len(data)
+        if wr_off + n <= sz:
+            ring[wr_off : wr_off + n] = data
+        else:
+            first_n = sz - wr_off
+            ring[wr_off:sz] = data[:first_n]
+            ring[0 : n - first_n] = data[first_n:]
+        struct.pack_into("<I", cb, desc_off + 12, (wr_off + n) % sz)
+        return n
+
+    def _consume_mock_rtt_down(self) -> None:
+        """Read complete newline-terminated host -> target commands from Down#0 ring."""
+        cb = self._mem.get(self._RTT_CB_ADDR)
+        if cb is None or len(cb) < 96:
+            return
+        desc_off = 72
+        _, p_buf, sz, wr_off, rd_off, _ = struct.unpack_from("<6I", cb, desc_off)
+        ring = self._mem.get(p_buf)
+        if ring is None or sz < 2 or wr_off >= sz or rd_off >= sz or wr_off == rd_off:
+            return
+        if wr_off > rd_off:
+            raw = bytes(ring[rd_off:wr_off])
+        else:
+            raw = bytes(ring[rd_off:sz] + ring[0:wr_off])
+        last_cr = raw.rfind(b"\r")
+        last_lf = raw.rfind(b"\n")
+        cut = max(last_cr, last_lf)
+        if cut < 0:
+            return
+        consumed = cut + 1
+        new_rd = (rd_off + consumed) % sz
+        struct.pack_into("<I", cb, desc_off + 16, new_rd)
+        text = self._rtt_rx_frag + raw[:consumed].decode("utf-8", errors="replace")
+        self._rtt_rx_frag = ""
+        norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        for line in norm.split("\n"):
+            cmd = line.strip()
+            if not cmd:
+                continue
+            low = cmd.lower()
+            if low == "help":
+                reply = "\x1b[36m[CMD]\x1b[0m 可用命令: help, ping, status, ver\r\n"
+            elif low == "ping":
+                reply = "\x1b[32m[CMD]\x1b[0m PONG\r\n"
+            elif low == "status":
+                dt = max(0.0, time.monotonic() - self._t0)
+                reply = (
+                    f"\x1b[34m[STAT]\x1b[0m t={dt:.2f}s fault={self._fault_kind} "
+                    f"halted={int(self._halted)}\r\n"
+                )
+            elif low == "ver":
+                reply = "\x1b[36m[SYS]\x1b[0m MockMCU STM32F407 + SEGGER RTT v7.94\r\n"
+            else:
+                reply = f"\x1b[94m> {cmd}\x1b[0m OK\r\n"
+            self._rtt_push_up(0, reply.encode("utf-8"))
+
+    def _pump_mock_rtt(self) -> None:
+        if self._pumping_rtt or not self._connected or self._halted:
+            return
+        self._pumping_rtt = True
+        try:
+            now = time.monotonic()
+            dt = max(0.0, now - self._rtt_t0)
+            if dt >= self._rtt_next_log_t:
+                seq = self._rtt_log_seq
+                self._rtt_log_seq += 1
+                if seq == 0:
+                    msg = (
+                        "\x1b[36;1m[RTT]\x1b[0m SEGGER RTT ControlBlock @ 0x20005000 "
+                        "(Up0=Terminal, Up1=JustFloat 3ch)\r\n"
+                    )
+                else:
+                    mode = seq % 4
+                    if mode == 0:
+                        msg = (
+                            f"\x1b[32m[INFO]\x1b[0m #{seq:04d} t={dt:7.2f}s "
+                            f"loop=10.0kHz vbus=24.1V\r\n"
+                        )
+                    elif mode == 1:
+                        id_val = 0.12 * math.sin(2.0 * math.pi * 1.2 * dt)
+                        iq_val = 2.40 + 0.35 * math.cos(2.0 * math.pi * 2.5 * dt)
+                        msg = f"\x1b[36m[FOC]\x1b[0m Id={id_val:+.3f}A Iq={iq_val:+.3f}A spd=1500rpm\r\n"
+                    elif mode == 2:
+                        msg = f"\x1b[90m[DBG]\x1b[0m DMA rx=2048B cpu={18 + (seq % 7)}% temp={41.2 + 0.1 * (seq % 5):.1f}C\r\n"
+                    else:
+                        msg = f"\x1b[33m[WARN]\x1b[0m jitter={(seq % 5) * 3 + 2}us (within budget)\r\n"
+                self._rtt_push_up(0, msg.encode("utf-8"))
+                self._rtt_next_log_t = dt + 0.38
+
+            # Generate 100 Hz 3-channel JustFloat binary telemetry frames on Up#1
+            if dt - self._rtt_next_wave_t > 0.12:
+                self._rtt_next_wave_t = dt - 0.12
+            sent = 0
+            tau = 2.0 * math.pi
+            while dt >= self._rtt_next_wave_t and sent < 16:
+                ts = self._rtt_next_wave_t
+                v0 = math.sin(tau * 4.0 * ts)
+                v1 = 0.75 * math.cos(tau * 8.0 * ts)
+                v2 = 1.0 if ((ts * 2.0) % 1.0) < 0.5 else -1.0
+                pkt = struct.pack("<3f4s", v0, v1, v2, b"\x00\x00\x80\x7f")
+                if self._rtt_push_up(1, pkt) == 0:
+                    self._rtt_next_wave_t = dt + 0.01
+                    break
+                self._rtt_next_wave_t += 0.01
+                sent += 1
+        finally:
+            self._pumping_rtt = False
 
     def add_symbol(self, name: str, addr: int, dtype: str, count: int) -> None:
         var = Var(name, addr, count * _SIZES[dtype], dtype, count)
@@ -1061,6 +1254,7 @@ class MockBackend:
         self._halted = False
         self._halt_t = None
         self._t0 = time.monotonic()
+        self._seed_mock_rtt()
         self.trigger_mock_fault("healthy")
         return True
 
@@ -1241,7 +1435,9 @@ class MockBackend:
             return False
         if self._halted:
             if self._halt_t is not None:
+                old_t0 = self._t0
                 self._t0 = time.monotonic() - self._halt_t
+                self._rtt_t0 += self._t0 - old_t0
             self._halted = False
             self._halt_t = None
         return True
@@ -1252,6 +1448,7 @@ class MockBackend:
     def tick(self) -> None:
         if self._halted:
             return
+        self._pump_mock_rtt()
         t = time.monotonic() - self._t0
         quat = self._vars.get("imu_quat")
         if quat is not None:
@@ -1335,6 +1532,13 @@ class MockBackend:
                 struct.pack_into("<f", self._mem[rv.addr], 0, val)
 
     def read(self, addr: int, size: int) -> bytes:
+        if (
+            self._connected
+            and not self._halted
+            and not self._pumping_rtt
+            and (addr <= self._RTT_CB_ADDR + 96 and addr + size > self._RTT_CB_ADDR)
+        ):
+            self._pump_mock_rtt()
         buf = self._mem.get(addr)
         if buf is not None and len(buf) >= size:
             return bytes(buf[:size])
@@ -1356,23 +1560,30 @@ class MockBackend:
 
     def write(self, addr: int, data: bytes) -> None:
         buf = self._mem.get(addr)
+        wrote_done = False
         if buf is not None and len(buf) >= len(data):
             buf[: len(data)] = data
-            return
-        wrote_any = False
-        end = addr + len(data)
-        for a, b in self._mem.items():
-            ov_lo = max(addr, a)
-            ov_hi = min(end, a + len(b))
-            if ov_hi > ov_lo:
-                b[ov_lo - a : ov_hi - a] = data[ov_lo - addr : ov_hi - addr]
-                wrote_any = True
-        if wrote_any:
-            # If the write extended beyond existing sparse chunks, store trailing remainder cleanly
-            covered_end = max(a + len(b) for a, b in self._mem.items() if max(addr, a) < min(end, a + len(b)))
-            if covered_end >= end:
-                return
-        self._mem[addr] = bytearray(data)
+            wrote_done = True
+        else:
+            wrote_any = False
+            end = addr + len(data)
+            for a, b in self._mem.items():
+                ov_lo = max(addr, a)
+                ov_hi = min(end, a + len(b))
+                if ov_hi > ov_lo:
+                    b[ov_lo - a : ov_hi - a] = data[ov_lo - addr : ov_hi - addr]
+                    wrote_any = True
+            if wrote_any:
+                # If the write extended beyond existing sparse chunks, store trailing remainder cleanly
+                covered_end = max(
+                    a + len(b) for a, b in self._mem.items() if max(addr, a) < min(end, a + len(b))
+                )
+                if covered_end >= end:
+                    wrote_done = True
+            if not wrote_done:
+                self._mem[addr] = bytearray(data)
+        if self._connected and not self._halted and addr == self._RTT_CB_ADDR + 84:
+            self._consume_mock_rtt_down()
 
 
 class JLinkBackend:
@@ -1409,6 +1620,7 @@ class JLinkBackend:
         self._read_proto_dll_id: int | None = None
         self._read_buf = None
         self._read_buf_size: int = 0
+        self._rtt_active: bool = False
 
     @property
     def connected(self) -> bool:
@@ -1600,6 +1812,7 @@ class JLinkBackend:
     def disconnect(self) -> None:
         with self._io_lock:
             self.hss_stop()
+            self.rtt_stop()
             if self._jlink is not None:
                 try:
                     self._jlink.close()
@@ -1988,3 +2201,84 @@ class JLinkBackend:
             if self._jlink is None:
                 raise RuntimeError("J-Link not connected")
             self._jlink.memory_write(addr, list(data))
+
+    def rtt_start(self, block_address: int | None = None) -> None:
+        """Start J-Link native RTT processing at optional control block address."""
+        with self._io_lock:
+            if self._jlink is None:
+                raise RuntimeError("J-Link not connected")
+            if self._rtt_active:
+                try:
+                    self._jlink.rtt_stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._rtt_active = False
+            addr_arg = int(block_address) if block_address is not None else None
+            self._jlink.rtt_start(addr_arg)
+            self._rtt_active = True
+
+    def rtt_stop(self) -> None:
+        """Stop J-Link native RTT processing if active."""
+        with self._io_lock:
+            was = self._rtt_active
+            self._rtt_active = False
+            if was and self._jlink is not None and callable(getattr(self._jlink, "rtt_stop", None)):
+                try:
+                    self._jlink.rtt_stop()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def rtt_list_buffers(self) -> tuple[list[dict], list[dict]]:
+        """Query configured J-Link RTT Up and Down buffer descriptors."""
+        def _collect(count: int, is_up: bool) -> list[dict]:
+            items: list[dict] = []
+            direction = 0 if is_up else 1
+            fallback_prefix = "Up#" if is_up else "Down#"
+            for idx in range(max(0, count)):
+                desc = self._jlink.rtt_get_buf_descriptor(idx, is_up)
+                sz = int(getattr(desc, "SizeOfBuffer", 0))
+                if sz <= 0:
+                    continue
+                raw_nm = getattr(desc, "acName", b"")
+                if isinstance(raw_nm, (bytes, bytearray)):
+                    nm = bytes(raw_nm).split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                else:
+                    nm = str(raw_nm or "").strip()
+                items.append({
+                    "index": idx,
+                    "direction": direction,
+                    "name": nm or ("Terminal" if idx == 0 else f"{fallback_prefix}{idx}"),
+                    "size": sz,
+                    "flags": int(getattr(desc, "Flags", 0)),
+                })
+            return items
+
+        last_exc: Exception | None = None
+        for attempt in range(12):
+            with self._io_lock:
+                if self._jlink is None:
+                    raise RuntimeError("J-Link not connected")
+                try:
+                    n_up = int(self._jlink.rtt_get_num_up_buffers())
+                    n_down = int(self._jlink.rtt_get_num_down_buffers())
+                    return _collect(n_up, True), _collect(n_down, False)
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+            if attempt < 11:
+                time.sleep(0.015)
+        raise RuntimeError(f"J-Link 未找到有效的 RTT 控制块或描述读取失败: {last_exc}")
+
+    def rtt_read(self, buffer_index: int = 0, num_bytes: int = 16384) -> bytes:
+        """Read up to ``num_bytes`` from target -> host J-Link RTT Up buffer."""
+        with self._io_lock:
+            if not self._rtt_active or self._jlink is None:
+                return b""
+            raw = self._jlink.rtt_read(int(buffer_index), max(1, int(num_bytes)))
+            return bytes(raw or ())
+
+    def rtt_write(self, buffer_index: int, data: bytes) -> int:
+        """Write bytes into host -> target J-Link RTT Down buffer."""
+        with self._io_lock:
+            if not self._rtt_active or self._jlink is None:
+                raise RuntimeError("RTT 尚未启动")
+            return int(self._jlink.rtt_write(int(buffer_index), list(bytes(data))))
