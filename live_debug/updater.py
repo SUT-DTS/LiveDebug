@@ -432,6 +432,68 @@ def _safe_extract_github_zip(raw_bytes: bytes, app_root: Path) -> int:
     return written
 
 
+def sync_installed_icons(app_root: Path) -> None:
+    """Refresh installed OS desktop/icon caches when updating an existing installation."""
+    root = Path(app_root).resolve()
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:  # noqa: BLE001
+            pass
+        ie4u = shutil.which("ie4uinit.exe")
+        if ie4u:
+            try:
+                subprocess.run([ie4u, "-show"], timeout=5, **_subprocess_kwargs())
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
+    data_dir = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    desktop_file = data_dir / "applications" / "live-debug.desktop"
+    dst_png = data_dir / "icons" / "hicolor" / "256x256" / "apps" / "live-debug.png"
+    dst_svg = data_dir / "icons" / "hicolor" / "scalable" / "apps" / "live-debug.svg"
+    if not (desktop_file.exists() or dst_png.exists() or dst_svg.exists()):
+        return
+
+    src_png = root / "assets" / "icon.png"
+    src_svg = root / "assets" / "icon.svg"
+    updated = False
+    if src_png.is_file() and (desktop_file.exists() or dst_png.exists()):
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_png, dst_png)
+        os.chmod(dst_png, 0o644)
+        updated = True
+    if src_svg.is_file() and (desktop_file.exists() or dst_svg.exists()):
+        dst_svg.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_svg, dst_svg)
+        os.chmod(dst_svg, 0o644)
+        updated = True
+
+    if updated:
+        gtk_cache = shutil.which("gtk-update-icon-cache")
+        if gtk_cache:
+            try:
+                subprocess.run(
+                    [gtk_cache, "-f", "-t", str(data_dir / "icons" / "hicolor")],
+                    timeout=5,
+                    **_subprocess_kwargs(),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        upd_db = shutil.which("update-desktop-database")
+        if upd_db and (data_dir / "applications").is_dir():
+            try:
+                subprocess.run(
+                    [upd_db, str(data_dir / "applications")],
+                    timeout=5,
+                    **_subprocess_kwargs(),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def apply_update(
     info: UpdateInfo,
     app_root: Path | str | None = None,
@@ -470,6 +532,7 @@ def apply_update(
         if pull_res.returncode != 0:
             err = (pull_res.stderr or pull_res.stdout or "git pull 失败").strip()
             return UpdateApplyResult(success=False, error=f"Git 自动更新失败：\n{err}")
+        sync_installed_icons(root)
         return UpdateApplyResult(
             success=True,
             needs_restart=True,
@@ -483,6 +546,7 @@ def apply_update(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw_bytes = resp.read()
         count = _safe_extract_github_zip(raw_bytes, root)
+        sync_installed_icons(root)
         return UpdateApplyResult(
             success=True,
             needs_restart=True,

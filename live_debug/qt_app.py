@@ -252,9 +252,9 @@ class LiveDebugMainWindow(QWidget):
 
         self.setObjectName("root")
         self.setWindowTitle(f"LIVE DEBUG v{__version__}")
-        icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
-        if icon_path.is_file():
-            self.setWindowIcon(QIcon(str(icon_path)))
+        app_icon = _resolve_app_icon()
+        if app_icon is not None:
+            self.setWindowIcon(app_icon)
         self.resize(1380, 840)
         self.setMinimumSize(960, 600)
 
@@ -4232,6 +4232,22 @@ class LiveDebugMainWindow(QWidget):
         super().closeEvent(event)
 
 
+def _resolve_app_icon() -> QIcon | None:
+    """Load the application icon (preferring multi-size .ico on Windows and .png elsewhere)."""
+    assets = Path(__file__).resolve().parent.parent / "assets"
+    candidates = (
+        (assets / "icon.ico", assets / "icon.png", assets / "icon.svg")
+        if os.name == "nt"
+        else (assets / "icon.png", assets / "icon.svg", assets / "icon.ico")
+    )
+    for cand in candidates:
+        if cand.is_file():
+            icon = QIcon(str(cand))
+            if not icon.isNull():
+                return icon
+    return None
+
+
 def main() -> None:
     """CLI / GUI entry point for live-debug (PySide6)."""
     import argparse
@@ -4254,10 +4270,21 @@ def main() -> None:
 
     import sys
 
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SUT-DTS.LiveDebug")
+        except Exception:  # noqa: BLE001
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("live-debug")
     app.setApplicationDisplayName("Live Debug")
     app.setDesktopFileName("live-debug")
+    app_icon = _resolve_app_icon()
+    if app_icon is not None:
+        app.setWindowIcon(app_icon)
     win = LiveDebugMainWindow(
         elf_path=args.elf,
         device=args.device,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "live-debug"
-version = "0.2.1"
+version = "0.2.2"
 description = "Non-intrusive embedded live variable debugger, real-time oscilloscope, and 3D attitude visualizer for J-Link / ST-Link / CMSIS-DAP / probe-rs / OpenOCD"
 readme = "README.md"
 requires-python = ">=3.9"

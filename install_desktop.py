@@ -77,15 +77,15 @@ def main():
 Type=Application
 Version=1.0
 Name=Live Debug
-GenericName=J-Link Variable Debugger
-Comment=实时变量监视 / 波形 / 3D 姿态（J-Link · PySide6）
+GenericName=Embedded Live Debugger
+Comment=免改固件多探针实时变量调试 / 波形 / 3D 姿态（PySide6）
 Exec={exec_cmd}
 Path={PROJ}
 Icon=live-debug
 StartupWMClass=live-debug
 Terminal=false
 Categories=Development;Debugger;Electronics;
-Keywords=J-Link;debug;oscilloscope;Ozone;IMU;arm;robot;
+Keywords=J-Link;CMSIS-DAP;ST-Link;probe-rs;OpenOCD;debug;oscilloscope;IMU;arm;
 StartupNotify=true
 """
     desktop_path = os.path.join(APPS, "live-debug.desktop")

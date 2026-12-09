@@ -1,10 +1,10 @@
 ﻿; Inno Setup 6 installer script for Live Debug (Windows x64)
 ; Build locally or via CI (see packaging/release-windows.yml.example):
 ;   set LIVE_DEBUG_ONEDIR=1 && pyinstaller packaging\live_debug.spec
-;   iscc /DAppVersion=0.2.1 packaging\windows_installer.iss
+;   iscc /DAppVersion=0.2.2 packaging\windows_installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.2.2"
 #endif
 
 #define AppName "Live Debug"

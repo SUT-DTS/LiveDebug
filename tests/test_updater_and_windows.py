@@ -24,7 +24,7 @@ from live_debug.backend import (
     find_jlink_library_paths,
 )
 from live_debug.core import _config_path, build_initial_config, default_ui_font_family
-from live_debug.qt_app import LiveDebugMainWindow
+from live_debug.qt_app import LiveDebugMainWindow, _resolve_app_icon
 from live_debug.qt_dialogs import SettingsDialog, UpdateDialog
 from live_debug.qt_theme import show_message_box
 from live_debug.updater import (
@@ -37,6 +37,7 @@ from live_debug.updater import (
     detect_install_mode,
     is_version_newer,
     parse_version,
+    sync_installed_icons,
 )
 
 
@@ -502,6 +503,31 @@ class TestInstallWizard(unittest.TestCase):
             )
             self.assertTrue(any("line-one" in ln for ln in streamed))
             self.assertTrue(any("line-two" in ln for ln in streamed))
+
+    def test_sync_installed_icons_refreshes_linux_hicolor_and_resolves_app_icon(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        _ensure_app()
+        app_icon = _resolve_app_icon()
+        self.assertIsNotNone(app_icon)
+        self.assertFalse(app_icon.isNull())
+
+        with tempfile.TemporaryDirectory() as td:
+            xdg_data = Path(td) / "xdg_data"
+            apps = xdg_data / "applications"
+            icon256 = xdg_data / "icons" / "hicolor" / "256x256" / "apps"
+            icon_svg = xdg_data / "icons" / "hicolor" / "scalable" / "apps"
+            apps.mkdir(parents=True)
+            icon256.mkdir(parents=True)
+            icon_svg.mkdir(parents=True)
+            (apps / "live-debug.desktop").write_text("[Desktop Entry]\nName=Live Debug\n", encoding="utf-8")
+            (icon256 / "live-debug.png").write_bytes(b"old-png")
+            (icon_svg / "live-debug.svg").write_text("old-svg", encoding="utf-8")
+
+            with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg_data)}):
+                sync_installed_icons(root)
+
+            self.assertEqual((icon256 / "live-debug.png").read_bytes(), (root / "assets" / "icon.png").read_bytes())
+            self.assertEqual((icon_svg / "live-debug.svg").read_bytes(), (root / "assets" / "icon.svg").read_bytes())
 
 
 if __name__ == "__main__":

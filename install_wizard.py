@@ -186,6 +186,51 @@ def _pip_needs_upgrade(py_exe: Path) -> bool:
         return False
 
 
+def _windows_desktop_dir() -> Path:
+    """Return the active Windows Desktop folder (supports OneDrive Desktop redirection)."""
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "[Environment]::GetFolderPath('Desktop')",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            out = (res.stdout or "").strip()
+            if out and Path(out).is_dir():
+                return Path(out)
+        except Exception:  # noqa: BLE001
+            pass
+    return Path.home() / "Desktop"
+
+
+def _refresh_windows_icon_cache() -> None:
+    """Notify Windows Explorer to refresh shortcut/icon caches after install."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:  # noqa: BLE001
+        pass
+    ie4u = shutil.which("ie4uinit.exe")
+    if ie4u:
+        try:
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if hasattr(subprocess, "CREATE_NO_WINDOW") else {}
+            subprocess.run([ie4u, "-show"], capture_output=True, timeout=5, check=False, **kw)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _setup_windows_launchers(
     target_dir: Path,
     py_exe: Path,
@@ -214,7 +259,8 @@ def _setup_windows_launchers(
         encoding="utf-8",
     )
 
-    desktop_lnk = Path.home() / "Desktop" / "Live Debug.lnk"
+    desktop_dir = _windows_desktop_dir()
+    desktop_lnk = desktop_dir / "Live Debug.lnk"
     menu_lnk = (
         Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
         / "Microsoft"
@@ -228,6 +274,7 @@ def _setup_windows_launchers(
     uninst_path.write_text(
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
+        f'del /f /q "{str(desktop_lnk)}" 2>nul\r\n'
         'del /f /q "%USERPROFILE%\\Desktop\\Live Debug.lnk" 2>nul\r\n'
         'del /f /q "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Live Debug.lnk" 2>nul\r\n'
         f'cd /d "%TEMP%"\r\n'
@@ -244,7 +291,7 @@ def _setup_windows_launchers(
             f'$sc = $ws.CreateShortcut("{str(lnk)}"); '
             f'$sc.TargetPath = "{str(vbs_path)}"; '
             f'$sc.WorkingDirectory = "{str(target_dir)}"; '
-            '$sc.Description = "Live Debug - J-Link 实时波形与 3D 调试工具"; '
+            '$sc.Description = "Live Debug - 嵌入式实时波形与 3D 调试工具"; '
             + (f'$sc.IconLocation = "{str(icon_ico)}"; ' if icon_ico.is_file() else "")
             + "$sc.Save()"
         )
@@ -261,6 +308,8 @@ def _setup_windows_launchers(
         if create_menu:
             _mk_lnk(menu_lnk)
             log_cb(f"已创建开始菜单快捷方式：{menu_lnk}")
+        if create_desktop or create_menu:
+            _refresh_windows_icon_cache()
 
     return vbs_path, uninst_path
 
@@ -322,20 +371,28 @@ def _setup_linux_launchers(
 Type=Application
 Version=1.0
 Name=Live Debug
-GenericName=J-Link Variable Debugger
-Comment=实时变量监视 / 波形 / 3D 姿态（J-Link · PySide6）
+GenericName=Embedded Live Debugger
+Comment=免改固件多探针实时变量调试 / 波形 / 3D 姿态（PySide6）
 Exec={exec_cmd}
 Path={str(target_dir)}
 Icon=live-debug
 StartupWMClass=live-debug
 Terminal=false
 Categories=Development;Debugger;Electronics;
-Keywords=J-Link;debug;oscilloscope;Ozone;IMU;arm;robot;
+Keywords=J-Link;CMSIS-DAP;ST-Link;probe-rs;OpenOCD;debug;oscilloscope;IMU;arm;
 StartupNotify=true
 """,
             encoding="utf-8",
         )
         os.chmod(desktop_path, 0o755)
+        for cmd, arg in (
+            ("update-desktop-database", str(apps)),
+            ("gtk-update-icon-cache", str(data_dir / "icons" / "hicolor")),
+        ):
+            exe = shutil.which(cmd)
+            if exe:
+                flags = ["-f", "-t", arg] if cmd == "gtk-update-icon-cache" else [arg]
+                subprocess.run([exe, *flags], capture_output=True, check=False)
         log_cb(f"已创建应用菜单快捷方式：{desktop_path}")
 
     return launch_sh, uninst_sh, desktop_path

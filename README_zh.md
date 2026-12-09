@@ -23,7 +23,7 @@
 </div>
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-v0.2.1-0EA5E9?style=flat-square)](https://github.com/SUT-DTS/LiveDebug/releases)
+[![Version](https://img.shields.io/badge/Version-v0.2.2-0EA5E9?style=flat-square)](https://github.com/SUT-DTS/LiveDebug/releases)
 [![Probes](https://img.shields.io/badge/Probes-J--Link%20%C2%B7%20CMSIS--DAP%20%C2%B7%20ST--Link%20%C2%B7%20probe--rs%20%C2%B7%20OpenOCD-14B8A6?style=flat-square)](#-多探针与工程工作区)
 [![GitHub Stars](https://img.shields.io/github/stars/SUT-DTS/LiveDebug?style=flat-square&logo=github&color=F59E0B)](https://github.com/SUT-DTS/LiveDebug/stargazers)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
